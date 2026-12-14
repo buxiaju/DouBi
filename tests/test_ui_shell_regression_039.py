@@ -253,7 +253,12 @@ def test_shortcut_card_button_shows_count_when_collapsed(qapp):
     qapp.processEvents()
 
     btn_text = page._shortcut_toggle_btn.text()
-    assert "11" in btn_text, f"按钮没显示快捷键数量：{btn_text!r}"
+    # 数量随注册的快捷键增减（0.5.0 新增 Ctrl+6 影视页后为 12）；
+    # 不写死具体值，只要求「真实注册数」出现在文案里——少注册一个
+    # 也会在这里红。
+    expected = sum(len(v) for v in win.shortcuts.cheat_sheet().values())
+    assert str(expected) in btn_text, \
+        f"按钮没显示快捷键数量（应为 {expected}）：{btn_text!r}"
     assert "展开" in btn_text, f"按钮没显示「展开」动作：{btn_text!r}"
     win.deleteLater()
 

@@ -48,13 +48,14 @@ def build_main_window():
     )
 
     from ..core.engine_loader import build_default_pipeline
-    from .feedback import toast_info, toast_success, toast_warning
+    from .feedback import toast_info, toast_success
     from .i18n import tr
     from .pages import (
         build_download_widgets,
         build_favorites_widgets,
         build_history_widgets,
         build_hot_widgets,
+        build_media_widgets,
         build_parse_widgets,
         build_search_widgets,
         build_settings_widgets,
@@ -75,6 +76,7 @@ def build_main_window():
     SearchPage, _ = build_search_widgets()
     HotPage, _ = build_hot_widgets()
     FavoritesPage, _ = build_favorites_widgets()
+    MediaPage, _ = build_media_widgets()
     SettingsPage, _ = build_settings_widgets()
 
     class MainWindow(MSFluentWindow):
@@ -177,6 +179,23 @@ def build_main_window():
             )
             # 0.3.6：热榜页右键「下载」/「搜索该词条并下载」同理。
             self.hot_interface.set_task_manager(self.task_manager)
+
+            # ---- 影视（MacCMS 聚合，BeyondTV 移植） ------------------
+            # 豆瓣热门卡片墙 + 采集站聚合搜索 + 选集下载。导航项受
+            # ``maccms_enabled`` 开关控制（设置 → 影视，重启生效）；
+            # 页面始终构造——隐藏时它不出网，只是不可达。
+            from ..core.config import load_config as _load_cfg_media
+
+            self.media_interface = MediaPage(self)
+            self.media_interface.setObjectName("mediaInterface")
+            self.media_interface.set_task_manager(self.task_manager)
+            if _load_cfg_media(None).maccms_enabled:
+                self.addSubInterface(
+                    self.media_interface,
+                    FluentIcon.MOVIE,
+                    tr("nav.media"),
+                    position=NavigationItemPosition.TOP,
+                )
 
             # ---- 收藏 (M6.51 GUI 入口) -------------------------------
             self.favorites_interface = FavoritesPage(self)
@@ -321,18 +340,18 @@ def build_main_window():
             * **工作线程查询**（QThreadPool）——主线程只做 UI 更新，
               单 Shot 定时器从工作线程回调到主线程。
             """
-            from PySide6.QtCore import QRunnable, QThreadPool, QTimer as _QTimer
+            from PySide6.QtCore import QRunnable, QThreadPool
+            from PySide6.QtCore import QTimer as _QTimer
             from PySide6.QtCore import Slot as _Slot
 
             try:
-                from ...core.config import load_config
+                from ..core.config import load_config
 
                 if not load_config(None).update_check_on_startup:
                     return
             except Exception:  # noqa: BLE001 — 配置读不出就不查
                 return
 
-            from qfluentwidgets import InfoBar
 
             window = self
             btn_holder = {"btn": self.about_btn}
@@ -340,7 +359,7 @@ def build_main_window():
             class _StartupRunnable(QRunnable):
                 @_Slot()
                 def run(self) -> None:
-                    from ...core import update_check
+                    from ..core import update_check
 
                     info = None
                     try:
@@ -442,7 +461,7 @@ def build_main_window():
             一次坏配置打断正在跑的下载。
             """
             try:
-                from ...core.config import load_config
+                from ..core.config import load_config
 
                 return bool(load_config(None).close_to_tray)
             except Exception:  # noqa: BLE001
@@ -724,6 +743,8 @@ def build_main_window():
             self.parse_interface._cfg = cfg
             self.search_interface._cfg = cfg
             self.hot_interface._cfg = cfg
+            if hasattr(self, "media_interface"):
+                self.media_interface.refresh_config(cfg)
             self.favorites_interface._cfg = cfg
             self.history_interface._cfg = cfg
             # 剪贴板监听开关实时跟随：开了且页面可见 → 启动轮询；
@@ -814,6 +835,11 @@ def build_main_window():
                 name="跳到热榜页", key="Ctrl+5",
                 callback=lambda: self._switch_to(self.hot_interface),
                 description="跳转到「热榜」页", category="导航",
+            )
+            sc.register(
+                name="跳到影视页", key="Ctrl+6",
+                callback=lambda: self._switch_to(self.media_interface),
+                description="跳转到「影视」页", category="导航",
             )
             sc.register(
                 name="打开设置", key="Ctrl+,",
@@ -910,6 +936,10 @@ def build_main_window():
             if current is self.hot_interface:
                 if hasattr(self.hot_interface, "refresh_btn"):
                     self.hot_interface.refresh_btn.click()
+                return
+            if current is self.media_interface:
+                if hasattr(self.media_interface, "_load_hot"):
+                    self.media_interface._load_hot()
                 return
             if current is self.settings_interface:
                 toast_info(self, "设置页", "设置即时生效。")

@@ -40,8 +40,32 @@
 │              qr_login / wbi                                  │
 │              （0.3.0 起 url.py 识别 live.bilibili.com 直播）  │
 │   youtube/  adapter / url（URL 分类 + yt-dlp extract_info）   │
+│   maccms/   adapter（MacCMS 详情 URL → 容器；0.5.0 起）       │
+│   generic / ytdlp_generic（priority=-1/-2 兜底链）            │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+### 1.1 MacCMS 影视聚合（0.5.0，BeyondTV 基础功能移植）
+
+```text
+doubi/maccms/（平台无关，四端共享）
+  catalog.py   纯函数：vod 归一化 / 多线路 play_url 解析 /
+               跨源去重 / HTML 详情 m3u8 提取 / 豆瓣清洗
+  client.py    httpx 异步：聚合搜索（并行+隔离+缓存）/ 详情
+               （JSON→JSON备→HTML→跨源兜底）/ 豆瓣发现 / 分享页
+               媒体解析（SSRF 黑名单，无内容转发）
+  sources.py   ~/.doubi/maccms_sources.json 持久化 + 内置 20 源
+               种子 + 失败熔断（3 次 / 5 分钟）
+  media.py     VodItem/Episode → MediaItem 桥接：
+               m3u8 → extra["is_hls"] → M3u8Engine
+               mp4 → extra["is_direct_video"] → DirectHttpEngine
+               分享页 → ensure_resolvable() 入队前抓页解析
+```
+
+影视页（GUI `ui/pages/media.py`，Ctrl+6）：豆瓣热门卡片墙 + 聚合
+搜索表格 + 选集弹窗 → 共享 TaskManager。设置在「设置 → 影视」卡
+（`maccms_enabled` / `maccms_douban_enabled` 进 AppConfig；源清单
+是数据，即时落盘 `maccms_sources.json`）。
 
 ## 2. 核心数据流
 

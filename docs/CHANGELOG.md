@@ -4,6 +4,7 @@
 >
 > | 版本 | 日期 | 一句话摘要 |
 > | --- | --- | --- |
+> | 0.5.0 | 2026-12-14 | 影视页（MacCMS 聚合，BeyondTV 基础功能移植）：豆瓣热门 + 聚合搜索 + 选集下载；源管理入设置页；新 `maccms` 平台适配器 |
 > | 0.4.5 | 2026-11-27 | 嗅探 HLS 产出格式尊重容器设置：mp4 目标不再传 --enableBinaryMerge，CLI 走 ffmpeg 封装直接产 .mp4（0.4.4 之前固定 .ts） |
 > | 0.4.4 | 2026-11-27 | 「100% 后重新下载」真根因修复：--saveName 只传纯 basename（v3.0.2 会把含目录链的值扁平化成怪名，引擎认不出自己的产出而判失败重试）+ workDir 绝对化 + 收尾递归认领 |
 > | 0.4.3 | 2026-11-27 | 修复「下载到 100% 又从头来」：合并/faststart 静默期被 180s 看门狗误杀 → keepalive 通道（文件系统活动续命）。注：该机制是真隐患但非此症状主因，主因见 0.4.4 |
@@ -31,6 +32,60 @@
 > - **测试基线**（passed / skipped）→ 见每版段尾的「统计」表，或者直接读 [BUILD.md](BUILD.md) §6.5 / §7 的本地全量 + ci 双口径脚本。
 > - **构建产物基线**（体积 / SHA256）→ 见 [BUILD.md](BUILD.md) §6.5 的「实测基线速查表」。
 > - **检索**：编辑器用 `Ctrl+F` 搜版本号（如 `0.3.6` 或 `M6.48`）是最快的跳转方式。
+
+## 0.5.0 (2026-12-14) — 影视页：MacCMS 聚合（BeyondTV 基础功能移植）
+
+**需求**：把 BeyondTV（LibreTV 协议迁移项目）的基础功能收编进豆比——
+一个「热门影视 + 搜索」的简单界面，能下载视频，相关设置放进豆比设置页。
+
+**架构落位**（三轴解耦不变）：
+
+- 新包 `doubi/maccms/`——**平台无关内核**：
+  - `catalog.py` 纯函数（零网络依赖）：MacCMS vod 条目归一化、多线路
+    `vod_play_url` 解析（`$$$` 分线路 / `#` 分集 / `$` 标题+地址）、
+    简介裸 m3u8 兜底、跨源去重（评分优先→集数次之）、HTML 详情页
+    m3u8 提取（非凡 `ffzy` 专用日期目录规则）、豆瓣发现条目清洗；
+  - `client.py` 网络层（httpx 异步）：聚合搜索（并行 + 单源失败隔离 +
+    60s 缓存）、详情（JSON `ac=videolist&ids=` → `ac=detail` 回退 →
+    HTML 详情页 → 跨源兜底）、豆瓣 `search_tags` / `search_subjects`
+    （allorigins 镜像回退）、分享页媒体解析（U酷 `/share/`、极速
+    `/play/` 抓页提取直链，SSRF 主机黑名单，无内容转发）；
+  - `sources.py` 源仓库：`~/.doubi/maccms_sources.json` 持久化 + 内置
+    20 源种子（BeyondTV 迁移清单）+ 失败熔断（连续 3 次 / 冷却 5 分钟）；
+  - `media.py` 下载桥接：`VodItem/Episode → MediaItem`，m3u8 标
+    `extra["is_hls"]`、直链标 `extra["is_direct_video"]`，m3u8 /
+    direct_http 引擎自动接管；分享页地址入队前
+    `ensure_resolvable()` 预解析，失败保留原 URL 走引擎失败路径。
+- 新适配器 `platforms/maccms/`（priority=0，pattern 收窄到 MacCMS
+  详情 URL：`/api.php/provide/vod/?...ids=` 与
+  `/index.php/vod/detail/id/{id}.html`）——服务「粘贴 URL 解析」入口
+  （解析页 / CLI / REST），影视页 UI 直接用 `media.py` 桥接不经它。
+- GUI：新「影视」页（`ui/pages/media.py`，Ctrl+6）——豆瓣热门卡片墙
+  （电影/剧集切换 + 标签下拉 + 海报 QNetworkAccessManager 异步加载，
+  点卡片填入搜索词）+ 聚合搜索表格 + 双击/右键 → 选集弹窗（全选/
+  全不选）→ 逐集入队共享 TaskManager；懒加载（首次显示才出网拉豆瓣）。
+- 设置页新「影视」卡：`maccms_enabled`（导航显隐，重启生效）/
+  `maccms_douban_enabled`（热门卡片墙，实时生效）走 AppConfig 自动
+  保存链；内容源启停 / 连接检测 / 自定义源添加即时落盘
+  `maccms_sources.json`（源是数据不是偏好，不进 config.yml）。
+- i18n：`nav.media` 键（zh_CN / en）。
+
+**顺手修的真 bug**：`ui/main_window.py` 既有 3 处
+`from ...core.config import ...` 相对层级越界（模块在 `doubi.ui`，
+三点 = 越过顶层包）。它们都在 try/except 里被静默吞掉——启动更新
+检查与 close_to_tray 读取实际一直走异常兜底分支。改为
+`..core.config`，0.3.14 的启动更新检查第一次真正生效。
+
+**判据**：新增 `test_maccms_catalog.py`（16）+ `test_maccms_sources.py`
+（14）+ `test_maccms_client.py`（15，全部 mock HTTP 不出网）+
+`test_maccms_media.py`（7）+ `test_maccms_ui.py`（8，offscreen），
+共 60 例全绿。全量回归：1760 passed / 8 skipped（local 模式，
+2026-12-14）。自检修复两处：海报加载（豆瓣 CDN 防盗链，QNetworkRequest
+补 Referer + UA，实测无 Referer 返回 418）；「换一批」翻页游标（之前
+永远请求 page_start=0，按钮无效；现 9 页循环，切分类/标签归零）。
+
+**边界**：只移植协议与地址清单，不含内容、不含任何授权绕过；第三方
+接口的可用性与内容授权由用户与提供方承担（与 BeyondTV 同一声明）。
 
 ## 0.4.5 (2026-11-27) — 嗅探 HLS 产出格式尊重容器设置
 

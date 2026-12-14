@@ -15,6 +15,7 @@ from . import (
     bilibili,  # noqa: F401  (side-effect: register adapter)
     douyin,  # noqa: F401  (side-effect: register adapter)
     generic,  # noqa: F401  (side-effect: register adapter; priority=-2 末位兜底)
+    maccms,  # noqa: F401  (side-effect: register adapter; MacCMS 影视详情 URL)
     youtube,  # noqa: F401  (side-effect: register adapter)
     ytdlp_generic,  # noqa: F401  (side-effect: register adapter; priority=-1 中间兜底)
 )

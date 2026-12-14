@@ -163,6 +163,7 @@ def build_settings_widgets():
         PushButton,
         StrongBodyLabel,
         SwitchButton,
+        TableWidget,
     )
 
     from ...core.config import DEFAULT_CONFIG_PATH, load_config
@@ -601,6 +602,12 @@ def build_settings_widgets():
             self._plugins_card = self._build_plugins_card()
             body_layout.addWidget(self._plugins_card["widget"])
 
+            # ---- 8.5) 影视卡（MacCMS 聚合，BeyondTV 移植） ----
+            # 开关走 AppConfig 自动保存链；内容源清单是数据不是偏好，
+            # 启停/检测即时落盘 ~/.doubi/maccms_sources.json。
+            self._media_card = self._build_media_card()
+            body_layout.addWidget(self._media_card["widget"])
+
             # ---- 9) 底部双列区：关于与更新 + 诊断 ----
             # 这两张卡内容都是「一行状态 + 一个按钮」，独占全宽浪费横向
             # 空间、拉长页面。两列并排把底部收短一整屏的 1/4。
@@ -912,8 +919,7 @@ def build_settings_widgets():
             ——与更新卡同款 ``QTimer.singleShot(0, receiver, fn)`` 路径。
             安装期间禁用按钮防重复点击；结束后自动重探状态。
             """
-            from PySide6.QtCore import QRunnable, QThreadPool
-            from PySide6.QtCore import QTimer
+            from PySide6.QtCore import QRunnable, QThreadPool, QTimer
             from PySide6.QtCore import Slot as _Slot
 
             btn = self._plugin_install_btn
@@ -993,6 +999,224 @@ def build_settings_widgets():
             timer_holder["timer"].start()
             QThreadPool.globalInstance().start(_InstallRunnable())
 
+        def _build_media_card(self) -> dict:
+            """「影视」卡：功能开关 + 内容源管理（启停 / 检测 / 添加）。
+
+            源清单由 :class:`doubi.maccms.sources.SourceStore` 持有——
+            本卡只做 UI 映射，启停 / 添加 / 检测都即时写盘，不走
+            config.yml 保存链（那是给 AppConfig 字段用的）。
+            """
+            from ...maccms.sources import default_store
+
+            self._media_store = default_store()
+            card_dict = self._build_card(
+                "影视",
+                "MacCMS 影视聚合（热门影视 + 搜索下载）；源启停与检测即时保存",
+            )
+            body = card_dict["body"]
+            form = QFormLayout(body)
+            form.setVerticalSpacing(SPACE_MD)
+            form.setHorizontalSpacing(SPACE_LG)
+            form.setContentsMargins(0, 0, 0, 0)
+
+            self.maccms_enabled = SwitchButton(body)
+            form.addRow("启用影视页（重启后生效）", self.maccms_enabled)
+            self.maccms_douban_enabled = SwitchButton(body)
+            form.addRow("热门影视卡片墙（豆瓣发现）", self.maccms_douban_enabled)
+
+            # ---- 源列表 ----
+            self._media_table = TableWidget(body)
+            self._media_table.setColumnCount(4)
+            self._media_table.setHorizontalHeaderLabels(["名称", "地址", "状态", "启用"])
+            self._media_table.verticalHeader().hide()
+            self._media_table.setWordWrap(False)
+            self._media_table.setEditTriggers(TableWidget.NoEditTriggers)
+            self._media_table.setSelectionBehavior(TableWidget.SelectRows)
+            self._media_table.verticalHeader().setDefaultSectionSize(30)
+            self._media_table.setMinimumHeight(220)
+            form.addRow("内容源（点击「启用」列勾选 / 取消）", self._media_table)
+
+            # ---- 源操作按钮行 ----
+            src_btn_row = QHBoxLayout()
+            src_btn_row.setContentsMargins(0, 0, 0, 0)
+            src_btn_row.setSpacing(SPACE_SM)
+            self._media_enable_all_btn = PushButton("全部启用", body)
+            self._media_enable_all_btn.clicked.connect(
+                lambda: self._on_media_set_all(True)
+            )
+            self._media_disable_all_btn = PushButton("全部停用", body)
+            self._media_disable_all_btn.clicked.connect(
+                lambda: self._on_media_set_all(False)
+            )
+            self._media_test_btn = PushButton("检测选中源", body)
+            self._media_test_btn.clicked.connect(self._on_media_test_selected)
+            src_btn_row.addWidget(self._media_enable_all_btn)
+            src_btn_row.addWidget(self._media_disable_all_btn)
+            src_btn_row.addWidget(self._media_test_btn)
+            src_btn_row.addStretch(1)
+            src_btn_holder = QWidget(body)
+            src_btn_holder.setStyleSheet("background: transparent;")
+            src_btn_holder.setLayout(src_btn_row)
+            form.addRow("", src_btn_holder)
+
+            # ---- 添加自定义源 ----
+            self._media_new_name = LineEdit(body)
+            self._media_new_name.setPlaceholderText("源名称，如 我的源")
+            self._media_new_url = LineEdit(body)
+            self._media_new_url.setPlaceholderText(
+                "接口地址，如 https://example.com/api.php/provide/vod/"
+            )
+            self._media_new_mode = ComboBox(body)
+            self._media_new_mode.addItems(["json", "html"])
+            self._media_add_btn = PushButton("添加", body)
+            self._media_add_btn.setFixedWidth(72)
+            self._media_add_btn.clicked.connect(self._on_media_add_source)
+            add_row = QHBoxLayout()
+            add_row.setContentsMargins(0, 0, 0, 0)
+            add_row.setSpacing(SPACE_SM)
+            add_row.addWidget(self._media_new_name, 1)
+            add_row.addWidget(self._media_new_url, 2)
+            add_row.addWidget(self._media_new_mode, 0)
+            add_row.addWidget(self._media_add_btn, 0)
+            add_holder = QWidget(body)
+            add_holder.setStyleSheet("background: transparent;")
+            add_holder.setLayout(add_row)
+            form.addRow("添加自定义源", add_holder)
+
+            self._refresh_media_table()
+            self._media_table.cellClicked.connect(self._on_media_cell_clicked)
+            return card_dict
+
+        # ---------------------------------------------------- 影视源辅助
+
+        def _refresh_media_table(self) -> None:
+            """源清单 → 表格。启用列用 checkbox 单元格，点击即切换。"""
+            from PySide6.QtCore import Qt as _Qt
+            from PySide6.QtWidgets import QTableWidgetItem as _QTableWidgetItem
+
+            sources = self._media_store.all_sources()
+            self._media_table.setRowCount(len(sources))
+            for i, src in enumerate(sources):
+                name_item = _QTableWidgetItem(src.name)
+                name_item.setData(_Qt.UserRole, src.id)
+                self._media_table.setItem(i, 0, name_item)
+                self._media_table.setItem(i, 1, _QTableWidgetItem(src.url))
+                self._media_table.setItem(i, 2, _QTableWidgetItem(src.status))
+                enable_item = _QTableWidgetItem()
+                enable_item.setFlags(
+                    _Qt.ItemIsEnabled | _Qt.ItemIsUserCheckable
+                )
+                enable_item.setCheckState(
+                    _Qt.Checked if src.enabled else _Qt.Unchecked
+                )
+                self._media_table.setItem(i, 3, enable_item)
+            self._media_table.setColumnWidth(0, 130)
+            self._media_table.setColumnWidth(2, 170)
+
+        def _on_media_cell_clicked(self, row: int, column: int) -> None:
+            """「启用」列被点击 → 翻转启停并写盘。"""
+            from PySide6.QtCore import Qt as _Qt
+
+            if column != 3 or row < 0:
+                return
+            item = self._media_table.item(row, 0)
+            if item is None:
+                return
+            sid = item.data(_Qt.UserRole)
+            src = self._media_store.get(sid)
+            if src is None:
+                return
+            self._media_store.set_enabled(sid, not src.enabled)
+            check_item = self._media_table.item(row, 3)
+            if check_item is not None:
+                check_item.setCheckState(
+                    _Qt.Checked if not src.enabled else _Qt.Unchecked
+                )
+
+        def _on_media_set_all(self, enabled: bool) -> None:
+            self._media_store.set_all_enabled(enabled)
+            self._refresh_media_table()
+            toast_success(
+                self, "已更新源启用状态",
+                f"全部{'启用' if enabled else '停用'}，共 "
+                f"{len(self._media_store.all_sources())} 个源。",
+            )
+
+        def _on_media_add_source(self) -> None:
+            from ...maccms.sources import MaccmsSource, allowed_url, source_id
+
+            name = self._media_new_name.text().strip()[:40]
+            url = self._media_new_url.text().strip()
+            if not name or not allowed_url(url):
+                toast_warning(self, "无法添加", "请填写源名称和有效的 http(s) 接口地址。")
+                return
+            mode = self._media_new_mode.currentText() or "json"
+            sid = source_id(url)
+            self._media_store.upsert(MaccmsSource(
+                id=sid, url=url, name=name,
+                detail_mode="html" if mode == "html" else "json",
+                enabled=True, builtin=False, status="未检测",
+            ))
+            self._media_new_name.clear()
+            self._media_new_url.clear()
+            self._refresh_media_table()
+            toast_success(self, "源已添加", f"{name}（{mode} 详情）")
+
+        def _on_media_test_selected(self) -> None:
+            """检测选中源（后台线程跑，完成后回主线程刷新状态列）。"""
+            from PySide6.QtCore import QTimer as _QTimer
+
+            rows = sorted({idx.row() for idx in self._media_table.selectedIndexes()})
+            if not rows:
+                toast_warning(self, "没有选中源", "先选中要检测的行（可按住 Ctrl 多选）。")
+                return
+            sids = []
+            for r in rows:
+                item = self._media_table.item(r, 0)
+                if item is not None:
+                    sids.append(item.data(Qt.UserRole))
+            sources = [s for s in (self._media_store.get(sid) for sid in sids) if s]
+            if not sources:
+                return
+            self._media_test_btn.setEnabled(False)
+
+            def _run_in_thread() -> None:
+                import asyncio
+
+                results: dict[str, str] = {}
+                for src in sources:
+                    try:
+                        from ...maccms.client import search_source
+
+                        movies = asyncio.run(search_source(src, "test", timeout=10.0))
+                        results[src.id] = f"连接成功 · {len(movies)} 项"
+                        self._media_store.record_success(src.name)
+                    except Exception as exc:  # noqa: BLE001 — 单源失败隔离
+                        from ...maccms.client import friendly_error
+
+                        results[src.id] = f"连接失败 · {friendly_error(str(exc))}"
+                    src.status = results[src.id]
+                self._media_store.persist()
+                _QTimer.singleShot(0, self, lambda: self._on_media_test_done(results))
+
+            import threading
+
+            threading.Thread(target=_run_in_thread, daemon=True).start()
+
+        def _on_media_test_done(self, results: dict[str, str]) -> None:
+            """检测完成（主线程）：刷新状态列 + 解锁按钮。"""
+            from PySide6.QtWidgets import QTableWidgetItem as _QTableWidgetItem
+
+            for i in range(self._media_table.rowCount()):
+                item = self._media_table.item(i, 0)
+                if item is None:
+                    continue
+                status = results.get(item.data(Qt.UserRole))
+                if status is not None:
+                    self._media_table.setItem(i, 2, _QTableWidgetItem(status))
+            self._media_test_btn.setEnabled(True)
+            toast_success(self, "检测完成", f"{len(results)} 个源已检测。")
+
         def _build_update_card(self) -> dict:
             """「关于与更新」卡：版本信息 + 手动检查 + 启动检查开关。
 
@@ -1067,8 +1291,8 @@ def build_settings_widgets():
             失败/无结果时状态行直接说明，不弹 toast——手动检查是显式
             动作，行内反馈已足够。
             """
-            from PySide6.QtCore import QThreadPool
-            from PySide6.QtCore import QRunnable, Slot as _Slot
+            from PySide6.QtCore import QRunnable, QThreadPool
+            from PySide6.QtCore import Slot as _Slot
 
             btn = self._check_update_btn
             btn.setEnabled(False)
@@ -1105,7 +1329,6 @@ def build_settings_widgets():
 
         def _show_update_result(self, info) -> None:
             """把 update_check 的结果渲染到状态行。``None`` 表示查询失败。"""
-            from qfluentwidgets import BodyLabel as _BL
 
             if info is None:
                 self._update_status.setText(
@@ -1388,6 +1611,15 @@ def build_settings_widgets():
                 self.update_check_on_startup.setChecked(
                     bool(getattr(self._cfg, "update_check_on_startup", True))
                 )
+            # 影视卡开关（构造顺序保证 _build_media_card 已建好）。
+            if hasattr(self, "maccms_enabled"):
+                self.maccms_enabled.setChecked(
+                    bool(getattr(self._cfg, "maccms_enabled", True))
+                )
+            if hasattr(self, "maccms_douban_enabled"):
+                self.maccms_douban_enabled.setChecked(
+                    bool(getattr(self._cfg, "maccms_douban_enabled", True))
+                )
             self._sync_theme_combo()
             self.cookies_dir_label.setText(
                 str(Path.home() / ".doubi" / "cookies")
@@ -1611,6 +1843,9 @@ def build_settings_widgets():
                         self.sniff_auto_play)
             if hasattr(self, "update_check_on_startup"):
                 switches = switches + (self.update_check_on_startup,)
+            if hasattr(self, "maccms_enabled"):
+                switches = switches + (self.maccms_enabled,
+                                       self.maccms_douban_enabled)
             for w in switches:
                 w.checkedChanged.connect(self._schedule_auto_save)
 
@@ -1705,6 +1940,12 @@ def build_settings_widgets():
             data["update_check_on_startup"] = getattr(
                 self, "update_check_on_startup", None
             ) is None or self.update_check_on_startup.isChecked()
+
+            # 影视卡开关（卡缺失时保持现有值——老测试的 page 不一定建卡）。
+            if hasattr(self, "maccms_enabled"):
+                data["maccms_enabled"] = self.maccms_enabled.isChecked()
+            if hasattr(self, "maccms_douban_enabled"):
+                data["maccms_douban_enabled"] = self.maccms_douban_enabled.isChecked()
 
             # 通用嗅探。时长夹到 5–60：低于 5 秒基本抓不到 m3u8（页面还没起播），
             # 高于 60 秒用户会以为程序卡死。非法输入回落到默认 15。

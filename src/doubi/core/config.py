@@ -111,6 +111,13 @@ DEFAULTS: dict[str, Any] = {
     # 默认开——版本提示是低打扰动作（只在有新版时出现一次），关掉是
     # 给完全离线 / 不想被提醒的用户准备的。
     "update_check_on_startup": True,
+    # ---- 影视页（MacCMS 聚合，BeyondTV 移植） ----
+    # maccms_enabled：导航栏是否显示「影视」页（重启生效）。
+    # maccms_douban_enabled：影视页顶部的豆瓣热门卡片墙开关。
+    # 内容源（采集站）清单不在这里——它们是数据不是偏好，落盘在
+    # ~/.doubi/maccms_sources.json，由设置页「影视」卡直接管理。
+    "maccms_enabled": True,
+    "maccms_douban_enabled": True,
 }
 
 
@@ -182,6 +189,10 @@ class AppConfig:
     #: 启动时后台检查 GitHub Releases 是否有新版本（默认开）。
     #: 关掉后完全不出网查询；设置页的「检查更新」按钮不受影响。
     update_check_on_startup: bool = DEFAULTS["update_check_on_startup"]
+    #: 影视页（MacCMS 聚合）导航入口开关；重启生效。
+    maccms_enabled: bool = DEFAULTS["maccms_enabled"]
+    #: 影视页豆瓣热门卡片墙开关（实时生效）。
+    maccms_douban_enabled: bool = DEFAULTS["maccms_douban_enabled"]
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -375,6 +386,14 @@ def load_config(path: Optional[Path] = None, *, env_prefix: str = "DOUBI_") -> A
         update_check_on_startup=_coerce(
             data.get("update_check_on_startup", DEFAULTS["update_check_on_startup"]),
             DEFAULTS["update_check_on_startup"],
+        ),
+        maccms_enabled=_coerce(
+            data.get("maccms_enabled", DEFAULTS["maccms_enabled"]),
+            DEFAULTS["maccms_enabled"],
+        ),
+        maccms_douban_enabled=_coerce(
+            data.get("maccms_douban_enabled", DEFAULTS["maccms_douban_enabled"]),
+            DEFAULTS["maccms_douban_enabled"],
         ),
     )
     # 0.3.3 P1-1 — best-effort one-shot migration of the legacy CWD-

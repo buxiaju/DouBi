@@ -31,6 +31,10 @@ class Platform(str, Enum):
     TIKTOK = "tiktok"
     XIAOHONGSHU = "xiaohongshu"
     WEIBO = "weibo"
+    #: MacCMS 影视聚合（BeyondTV 移植）：影视页搜索/热门的下载任务。
+    #: 直链 m3u8/mp4 由 m3u8 / direct_http 引擎接管，本平台适配器
+    #: 只负责解析采集站详情页 URL。
+    MACMS = "maccms"
     #: 把任意 URL 丢给 yt-dlp 自身 extractor，覆盖 yt-dlp 内置的 1800+ 站点
     #: （Twitter / Instagram / Vimeo / Reddit / Vimeo / Pixiv / AcFun / 虎牙
     #: / 斗鱼 / 网易云 / QQ 音乐 / 喜马拉雅 / 央视频 / …）。priority=-1 让
