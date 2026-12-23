@@ -228,6 +228,26 @@ def test_call_add_to_queue_with_unknown_url_reports_failed(monkeypatch):
 
     monkeypatch.setattr(yt_dlp, "YoutubeDL", _BoomYDL)
 
+    # 0.5.2 修：ytdlp_generic 失败后 pipeline 会兜底到「通用嗅探」适配器，
+    # 而通用嗅探**真起 Playwright 浏览器**去访问 example.com（等 networkidle
+    # + 点击 + 重嗅探）。实测这条路径单用例 28.8 秒，网络被黑洞时直接挂死。
+    # 这里把 Sniffer 换成不起浏览器的替身，直接返回「0 个视频 URL」——
+    # 适配器照样走「嗅探失败 → 错误项 → 任务 failed」的路径，断言不变。
+    class _NoBrowserSniffer:
+        """替身：不起浏览器、不联网，立刻返回空结果。"""
+
+        def __init__(self, options):    # noqa: ARG002 - 对齐真实签名即可
+            self.options = options
+
+        async def sniff(self, url):    # noqa: ARG002 - 对齐真实签名即可
+            from doubi.core.sniffer import SniffResult
+
+            return SniffResult(page_url=url, items=[])
+
+    monkeypatch.setattr(
+        "doubi.platforms.generic.adapter.Sniffer", _NoBrowserSniffer
+    )
+
     async def _run():
         return await mcp_server._dispatch({
             "jsonrpc": "2.0", "id": 21, "method": "tools/call",

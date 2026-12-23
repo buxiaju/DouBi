@@ -56,6 +56,33 @@ python scripts/run_full_tests.py --mode gui-slow
   shell regression 文件显式销毁窗口。037+039 同进程 >10min → 10.3s。
   若未来再出现「合集慢/挂」，先怀疑又有人裸 `connect(lambda:)` 到全局单例，
   用 py-spy dump 抓栈定位。
+- ~~全量跑到 ~88% 卡死 / 比基线慢 12 倍~~ **0.5.1 已修**（2026-12）：根因是
+  **测试进程里 qfluentwidgets 的控件注册表只进不出**——`StyleSheetManager.register()`
+  挂的 `widget.destroyed` 注销回调要靠 C++ 析构才触发，而 `deleteLater()` 排的
+  DeferredDelete 事件 `processEvents()` **不消费**（那是事件循环重新拿到控制权
+  时才处理的阶段），于是测试建的窗口永远不销毁、注册表只涨不落
+  （实测 0 → 3668 个控件），`set_theme()` 每次遍历整张表重刷 QSS → 二次方劣化，
+  单个用例实测退化到 **361.7s**、进程 RSS 涨到 5.3 GB。
+  修法：`tests/conftest.py` 的全局 autouse fixture 在每个用例后销毁残留顶层窗口
+  并**显式补发 DeferredDelete**
+  （`QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)`），
+  注册表随即回落到 0；模块级共享窗口的模块用 `KEEP_TOP_LEVEL_WIDGETS = True`
+  豁免（当前只有 `test_theme_apply_gui.py`）。
+  修后全量 **18m52s → ~4m40s**、RSS 峰值（单跑实测）**363 MB**。
+  `tests/test_ui_window_cleanup.py`（4 例）守着这条机制——其中
+  `test_bbb_registry_is_cleaned_by_autouse_fixture` 守的是**接线**
+  （把 conftest 里那行回收调用删掉它就会红，已做反向对照验证）。
+  **若未来再出现「合集慢/挂」，第一件事是量注册表长度**：
+  `len(qfluentwidgets.common.style_sheet.styleSheetManager.widgets)`
+  ——它必须随用例回落到 0，不回落就说明又漏了窗口回收。
+
+**测试里不许起真浏览器 / 真联网**：`tests/conftest.py` 的 `_block_real_network`
+autouse fixture 在 socket 层拦截——连非回环地址当场抛 OSError（httpx 包成
+ConnectError），把「静默真联网 → 慢慢挂死」变成「立刻失败」；回环放行，
+本地起服务的用例不受影响。通用嗅探（Playwright）尤其危险：一旦在用例里真跑，
+单用例 28.8s、网络被黑洞时直接挂死。`tests/test_mcp.py` 用替身 `Sniffer`
+断掉那条路径（见 CHANGELOG 0.5.1 §九）。新增涉及嗅探的用例一律照抄那个替身。
+`tests/test_no_real_network.py` 守着这个拦截器本身。
 
 **断网口径探针**（防「测试静默真联网」）：`.scratch/nonet_hits.log`，
 判据是 `^HIT` 行数（不是总行数——nonet.py v3 写 4 行/命中，v6 写 1 行/命中）。
@@ -146,8 +173,17 @@ python scripts/run_full_tests.py --mode gui-slow
 - **qfluentwidgets `InfoBar.*(message=...)`** 第 2 个参数叫 `content`，无 `message`
   → 用 `title=` + `content=`
 - **AST 守护测试** `tests/test_ui_qfluent_api_guards.py`：禁止 `currentItem()`、禁止 `InfoBar.* message=`、禁止未知 InfoBar 方法名
-- **PySide6 offscreen 跨文件状态累积**：6 个 UI shell 测试合集跑会挂，单跑过
-  → 发版前拆批跑
+- **PySide6 offscreen 跨文件状态累积**：~~6 个 UI shell 测试合集跑会挂，单跑过
+  → 发版前拆批跑~~ **已全修**（0.3.11 修主题订阅/路由泄漏链，0.5.1 再修
+  qfluentwidgets 控件注册表只进不出那一层）→ 现在全量单进程直接跑即可，
+  **不必拆批**。若又出现「合集慢/挂」，第一件事是量
+  `len(qfluentwidgets.common.style_sheet.styleSheetManager.widgets)`
+  ——它必须随用例回落到 0，不回落就说明又漏了窗口回收
+- **测试会写用户真实 DB**：全量跑里 `Database` 默认连的是
+  `~/.doubi/doubi.db`（不是 tmp），日志里能看到 `Database ready: ...` 那行。
+  跑完一轮全量，用户库里会多出测试造的 task / media_item 记录。
+  跑测试前先备份该文件；**不要**在用户有真实数据时反复跑全量。
+  （本轮实测这不影响速度与稳定性，但它是「静默失败」——不报错、只是脏数据。）
 - **断网探针** `.scratch/nonetSS.py` v6：每次命中写 1 行（v3 写 4 行/host=2 host）
   → 判据是 `^HIT` 行数，**不是文件总行数**
 - **NSIS /S 静默安装**：0.3.5 起 `EnsureAppClosed` 在 `MessageBox` 之前 `IfSilent doubi_kill`，不必先 `Stop-Process doubi-gui`

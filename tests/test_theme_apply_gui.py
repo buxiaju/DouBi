@@ -32,6 +32,11 @@ if str(SRC) not in sys.path:
 
 pytestmark = [pytest.mark.gui, pytest.mark.slow]
 
+# 本模块的 ``window`` fixture 是 module 级的，多个参数化用例共用同一个窗口。
+# ``tests/conftest.py`` 的全局回收 fixture 会在每个用例之后销毁顶层窗口，
+# 那会把这里的共享窗口在第一个参数化用例之后就拆掉——所以显式豁免。
+KEEP_TOP_LEVEL_WIDGETS = True
+
 
 def _require_gui() -> None:
     try:
