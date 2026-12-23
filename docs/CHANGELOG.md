@@ -4,6 +4,7 @@
 >
 > | 版本 | 日期 | 一句话摘要 |
 > | --- | --- | --- |
+> | 0.5.1 | 2026-12-23 | 收藏功能真缺陷修复 ×8：收藏夹名称列空白 / 收藏夹视频行不可下载 / 抖音登录过期无引导 / 切类型不清表不刷新 / 切平台残留 ID / 下钻重复请求 / 旧响应落到新 tab / 名称列被截断；**全量测试 18m52s → 4m43s，跑到 88% 卡死修复** |
 > | 0.5.0 | 2026-12-14 | 影视页（MacCMS 聚合，BeyondTV 基础功能移植）：豆瓣热门 + 聚合搜索 + 选集下载；源管理入设置页；新 `maccms` 平台适配器 |
 > | 0.4.5 | 2026-11-27 | 嗅探 HLS 产出格式尊重容器设置：mp4 目标不再传 --enableBinaryMerge，CLI 走 ffmpeg 封装直接产 .mp4（0.4.4 之前固定 .ts） |
 > | 0.4.4 | 2026-11-27 | 「100% 后重新下载」真根因修复：--saveName 只传纯 basename（v3.0.2 会把含目录链的值扁平化成怪名，引擎认不出自己的产出而判失败重试）+ workDir 绝对化 + 收尾递归认领 |
@@ -32,6 +33,237 @@
 > - **测试基线**（passed / skipped）→ 见每版段尾的「统计」表，或者直接读 [BUILD.md](BUILD.md) §6.5 / §7 的本地全量 + ci 双口径脚本。
 > - **构建产物基线**（体积 / SHA256）→ 见 [BUILD.md](BUILD.md) §6.5 的「实测基线速查表」。
 > - **检索**：编辑器用 `Ctrl+F` 搜版本号（如 `0.3.6` 或 `M6.48`）是最快的跳转方式。
+
+## 0.5.1 (2026-12-23) — 收藏功能真缺陷修复 ×8 + 全量测试速度与卡死修复
+
+**需求**：修复收藏功能的问题；解决全量测试缓慢和会卡住的问题。
+
+第一组没有加功能——收藏页 0.3.12 建起来、0.4.1 补了 B 站，但**八处
+真缺陷**一直没被发现：夹具里的数据长得"太好看"，把真实载荷的问题
+全遮住了。本轮按「症状 / 根因 / 修法 / 判据」四段式逐条修。
+
+第二组是工程侧的：全量回归实测 18m52s、且每轮都停在 88% 不动（进程
+100% CPU 自旋，像挂死），比文档基线慢约 12 倍。根因不在业务代码，在测试
+进程里 qfluentwidgets 的控件注册表只进不出——详见第九节。
+
+### 一、抖音收藏夹名称列整列空白
+
+**症状**：抖音「收藏夹」列表有 ID 有类型，但**名称列一整列都是空的**，
+用户分不清哪个夹是哪个。
+
+**根因**：`ui/pages/favorites.py` 的 `KIND_ROW_FIELDS["favorites"]["name"]`
+取的是 `collect_name`，而平台 `/aweme/v1/web/collects/list/` 实际返回
+的键是 **`collects_name`**（CLI 的 JSONL 输出与 `test_douyin_favorites.py`
+的夹具用的都是 `collects_name`）。测试夹具当时手写成了 `collect_name`，
+于是**测试全绿、真实数据全空**。
+
+**修法**：键序改为 `("collects_name", "collect_name", "name", "title")`
+——真实键优先，旧键保留兜底（其他端点变体不因此渲染空白）。
+
+### 二、抖音「收藏夹视频」行不可下载
+
+**症状**：下钻进收藏夹视频后，表格的名称 / ID / 链接**全是空的**，
+右键「下载 / 复制链接 / 在浏览器中打开」**三个动作全灰**——收藏页
+最核心的「看到就下」链路整条不通。
+
+**根因**：`iter_collects_videos` 走 `_cursor_paginate`，原样返回 page
+items；而抖音有时把 aweme 装在 `aweme` / `aweme_info` / `aweme_detail`
+**信封**里。另外两个 aweme 列表端点（`iter_mix_awemes` /
+`iter_user_posts`）都过 `_extract_awemes` 解包，唯独这个没有——
+它的 docstring 甚至写着「existing `_extract_awemes` machinery handles
+the wrapping」，**文档声称的行为代码里根本没做**。信封不解，每行就都
+缺 `aweme_id` / `desc`：GUI 三个动作全灰，CLI 出的行也没有
+`share_url`（`doubi download --batch -` 直接接不上）。
+
+**修法**：新增 `_unwrap_aweme_rows()`——**只拆信封、不丢行**。这里刻意
+不用 `_extract_awemes`：那个函数是给「整页都是 aweme」的端点用的（认不
+出的条目丢掉是对的），但「收藏夹视频」是**逐条视频的清单**，丢行等于吞
+数据，所以认不出的行原样保留，交给上层的多键兜底处理。
+
+**取证边界**：`collects_name` 这个键名取自 `tests/test_douyin_favorites.py`
+的夹具与 CHANGELOG 里的 CLI 输出示例，**不是**实测的线上响应；`aweme_info`
+信封的同理（依据是另外两个 aweme 列表端点都过 `_extract_awemes`，以及
+本端点 docstring 自称已处理）。因此 `_unwrap_aweme_rows` 对**没被包装**
+的行是 no-op——平台真不包装时行为与修前一致，不会有副作用。
+
+**未覆盖**：另外三类（收藏合集 / 收藏音乐 / 收藏短剧）的行结构**未做
+同样的加固**。它们的 docstring 明说「每一行**就是** mix_info / mc_info /
+series_info」，与各自 `data_key`（`mix_infos` / `mc_list` / `series_infos`）
+的语义自洽，且没有第三个 aweme 列表端点可对照——在没有实测响应的前提下
+去猜它们是否也有信封，属于凭空加防御。若实测发现这三类同样被包装，
+按本节的 `_unwrap_aweme_rows` 模式推广即可。
+
+### 三、抖音登录态过期没有引导
+
+**症状**：抖音 cookie 过期后点刷新，只看到「暂无内容 / 这一类收藏是空的，
+或平台限流了」——用户以为是自己收藏夹空，实际上是登录态失效了。
+
+**根因**：GUI 的 `_run_favorites` 调 `collect_favorites_async` 时**没传
+`error_sink`**，平台回 401 时的 `hint=need_login` 被丢在门外。B 站侧
+一直处理了这个提示（`_run_bili` 有 `need_login` 分支），**抖音侧漏了**。
+
+**修法**：传 `error_sink`，空结果 + `hint=need_login` → 走 need_login
+引导态（「去设置页登录抖音」），与 B 站侧口径统一。
+
+### 四、切类型不清旧表、空结果时切类型无反应
+
+**症状**：（a）切到别的收藏类型，**表格里还是上一类的行**——各类型行
+结构不同，右键菜单对着错位 record 走火；（b）上一类拉了个**空结果**
+（比如「收藏夹」为空）时，切类型**什么都不发生**，用户看到的还是
+「尚未加载」。
+
+**根因**：`_on_kind_changed` / `_on_bili_kind_changed` 里
+`if self._rows: self._on_refresh()`——判据是「上一类有没有行」。空结果
+时判据为假，切类型静默无反应。且清表时只清了内存里的 `self._rows`，
+**`QTableWidget` 里的旧行还在**（两者不联动）。
+
+**修法**：新增 `_clear_table()`（`setRowCount(0)` + 清统计条 + 清
+`_rows`），切类型无条件清表；刷新判据换成「本页是否已经加载过一次」
+（`_has_loaded`，空结果也算），语义变成「用户按过一次刷新，换类型
+就该跟着换数据」。
+
+### 五、切平台后抖音 ID 残留到 B 站
+
+**症状**：抖音收藏夹填了 `collects_id`，切到 B 站后这个值还留在 `fid`
+输入框里，用户直接点刷新——拿抖音 ID 去查 B 站收藏夹，请求发得出去，
+结果必然是错的，**且没有任何报错提示**。
+
+**根因**：`_on_platform_changed` 清了行、换了 tab，但没清 ID 输入框。
+抖音 `collects_id` 与 B 站 `fid` 是两套命名空间。
+
+**修法**：切平台时 `self._collect_id_input.clear()`。
+
+### 六、下钻收藏夹连发两次请求
+
+**症状**：在「收藏夹」列表右键「查看收藏夹视频」，同一份数据**连发两个
+请求**。
+
+**根因**：`setCurrentItem` 本身会触发 `currentItemChanged` → 切类型
+处理器 → 一次刷新；旧代码在切换之后**又显式调一次** `_on_refresh()`。
+而 `_run_async` 在无事件循环时是 `asyncio.run` **同步跑完**的，所以
+简单加个「加载中」闸门挡不住「跑完再刷一次」。
+
+**修法**：引入**拉取代次** `_refresh_seq`——每次 `_on_refresh` 真正派发时
+自增，响应回来时对照，代次不符说明期间又发起了新一轮，本轮结果**整体
+作废**（不写表格、不改状态）。下钻处据此判断「切 tab 是否已经刷过」，
+没刷过才补一次。
+
+**边界**：当前 GUI 的 `_run_async` 在无事件循环时走 `asyncio.run`（**阻塞
+UI 线程**），所以「慢响应盖掉新数据」在现行路径下并不会真的发生——代次
+机制是**防御性**的（为将来接入真异步事件循环 / 多请求并发预留）。真正
+被它堵住的是「同一轮内重复发请求」这个确定存在的浪费。
+
+### 七、切类型后上一类的在飞响应落到新 tab 下
+
+**症状**：在「收藏夹」页点刷新（请求在飞）→ 切到「收藏夹视频」（没填
+ID，刷新被守卫拦下）→ 上一轮的响应回来，**「收藏夹」的行被写进了
+「收藏夹视频」的表格**。行结构与 tab 不匹配，右键菜单对着错位 record
+走火。
+
+**根因**：代次 `_refresh_seq` 只在**真正派发**时自增。切类型时若新类型
+缺 ID，守卫拦下刷新 → **没有派发** → 代次不变 → 上一类的响应落地时
+「代次仍然匹配」，被当成有效数据接受。
+
+**修法**：加**上下文令牌** `_context_token()`（= `platform:kind`）。
+每次派发时记下发起时的令牌，响应落地时核对——令牌变了说明用户已经切到
+别的平台 / 类型，这一轮属于旧上下文，**整体丢弃**。令牌按**上下文**
+判定，不受「有没有派发」影响，正好补上代次管不到的洞。
+
+### 八、名称列被截断成「我的收…」
+
+**症状**：即便名称取到了，「我的收藏夹1」在表格里只显示成「我的收…」。
+
+**根因**：收藏页的表格**没有设列宽**（历史页 / 搜索页都有），Qt 默认按
+内容算宽度，四列平分剩余空间——而「名称」恰恰是这一页最该看清的字段
+（收藏夹名 / 视频标题长度差异极大）。
+
+**修法**：与历史页同策略——「名称」列设为唯一 Stretch 列吃掉剩余宽度，
+其余三列给固定宽度（ID 200 / 类型 132 / 链接 300）。ID 本来就是长数字，
+截断不影响辨识。
+
+### 九、全量测试跑到 88% 卡死、整体慢 12 倍
+
+**症状**：`python scripts/run_full_tests.py --mode local` 实测 **18m52s**
+（1781 例），四轮实测**每轮都停在 88% 不动**——进程 100% CPU 自旋，看起来
+像挂死；期间 RSS 一路涨到 **5.3 GB**。文档记载的基线是 0.3.4 的 ~95s
+（1298 例），慢了约 **12 倍**。
+
+**根因**：不在业务代码，在**测试进程里 qfluentwidgets 的控件注册表只进不出**。
+`StyleSheetManager.register()` 给每个被库设过样式表的控件挂一条
+`widget.destroyed.connect(lambda: self.deregister(widget))`；测试建的窗口
+永远不被 C++ 销毁——`QWidget.deleteLater()` 只是往队列里排一个 DeferredDelete
+事件，而 `QApplication.processEvents()` **不消费** DeferredDelete（那是事件
+循环重新拿到控制权时才处理的阶段）。于是 `destroyed` 永远不发、注册表条目
+永远不摘。而 `DouBi.ui.theme.set_theme()` 每次切主题都遍历整张表、逐个重刷
+QSS（实测 ~9ms/控件）→ 表越滚越大 → **二次方劣化**。
+
+修复前的实测证据（单进程全量跑）：
+
+- 注册表从 0 涨到 **3668** 个控件；
+- `test_ui_polish.py::test_load_app_icon_follows_current_theme` 单个用例
+  **361.7 秒**；`test_header_qss_uses_gradient_or_fallback` 57.7 秒——
+  这就是「停在 88%」的真相，不是死锁；
+- 同一个尾部文件组（225 例）**单独跑只要 65 秒**，全量跑里却吃掉约 15 分钟；
+- 另一条独立的卡点：`test_mcp.py` 有一个用例在 ytdlp_generic 失败后兜底到
+  「通用嗅探」，**真起了 Playwright 浏览器**访问 example.com（等 networkidle
+  + 点击 + 重嗅探），单用例 28.8 秒，网络被黑洞时直接挂死。
+
+**修法**：
+
+1. `tests/conftest.py` 的全局 autouse fixture：每个用例跑完把残留的顶层窗口
+   `deleteLater()`，再**显式补发** DeferredDelete 事件
+   （`QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)`），
+   C++ 层销毁触发 `destroyed` → qfluentwidgets 的注销回调照常执行 →
+   注册表回落。模块级共享窗口的模块用 `KEEP_TOP_LEVEL_WIDGETS = True` 豁免
+   （当前只有 `tests/test_theme_apply_gui.py`）。
+2. `tests/test_mcp.py`：把通用嗅探的 `Sniffer` 换成不起浏览器的替身，
+   保留「嗅探失败 → 错误项 → 任务 failed」的断言语义，断掉真实网络。
+3. `tests/conftest.py` 增加 socket 层兜底：连非回环地址当场抛 OSError
+   （httpx 包成 ConnectError，用例里「网络失败」那一侧的断言仍成立），
+   把「静默真联网 → 慢慢挂死」变成「立刻失败」。0.3.3 就宣称过「全量测试
+   零真实网络访问」，这次把承诺落到机制上。
+
+**判据**：
+
+- 全量 local：**18m52s → ~4m40s**（快约 4 倍；四轮实测 4m32s / 4m36s /
+  4m41s / 4m43s），全程无停顿；
+- 注册表在用例之间回落到 0（峰值 230 = 单个用例内的窗口）；
+- 最慢用例 **361.7s → 6.1s**；
+- 进程 RSS 峰值：修复前观察到 **5.3 GB**（该轮与另两轮 pytest 并发，数值含
+  干扰，但注册表累积是确定的）；修复后单跑实测 **363 MB**（12s 采样）；
+- 新增回归守护 7 例（`tests/test_ui_window_cleanup.py` 4 例 +
+  `tests/test_no_real_network.py` 3 例）——回归的表现不是「某个用例红了」，
+  而是「整轮跑到 88% 又开始卡」，所以必须有专门用例守着。
+  其中 `test_bbb_registry_is_cleaned_by_autouse_fixture` 守的是**接线**
+  （把 conftest 里的回收调用删掉它就会红，已做反向对照验证）。
+
+### 十、打包与发版基线
+
+| 项 | 0.5.0 | **0.5.1** | 备注 |
+| --- | --- | --- | --- |
+| 安装包体积 | 78,350,795 B / 74.7 MB | **76,670,375 B / 73.1 MB** | 压缩率 31.9%（CRC `0xDB5854A6`） |
+| 安装包 SHA256 | `69f24b77…` | **`97b0a85c897bcb07e68ffdcd943c891a052530c6341ccac79eb5472a7f136434`** | 侧签 `dist/DouBi-Setup-0.5.1.exe.sha256` + `dist/SHA256SUMS.txt` 同格式（`<hash> *<文件名>` + LF，无 BOM） |
+| onedir 产物 | 237 MB | **228.8 MB / 554 文件** | 静默装后落盘 555 文件（含 `uninstall.exe`） |
+| WebEngine 残留 | 0 | **0** | `*headless_shell*` / `Qt6WebEngineCore.dll` / `qtwebengine_resources*.pak` / `Qt6WebEngineCore.pyd` 逐项按**文件**计为 0 |
+| 静默安装 | — | **11.5s** | `/S /D=%LOCALAPPDATA%\DouBi_VerifyTest_051` |
+| 静默卸载 | — | **3.2s** | **故意开着程序**验 `EnsureAppClosed`：残留进程 0 / 验证目录、HKCU 键清空 / `doubi.db` 零残留 / `~/.doubi` 按设计保留 |
+| 标题栏 i18n | — | **PASS** | `豆比下载 0.5.1  ·  多平台视频下载器 - DouBi`，`Responding=True`，内存 193.5 MB |
+
+> 安装包体积比 0.5.0 小 1.6 MB：仍是「不捆绑 Chromium 内核」的精简版，
+> 增量来自本机 Playwright 浏览器目录的版本漂移，不是代码膨胀。
+
+### 统计
+
+> | 口径 | 0.5.0 | **0.5.1** | 差量 |
+> | --- | --- | --- | --- |
+> | local 全量 | 1760 passed / 8 skipped | **1790 passed / 8 skipped** | +30 |
+> | local 全量耗时 | 未记录 | **~4m40s**（修复前 18m52s） | 快约 4 倍 |
+> | local 最慢用例 | — | **6.1s**（修复前 361.7s） | 快 59 倍 |
+> | 进程 RSS 峰值 | 5.3 GB（并发跑测时观察） | **363 MB**（单跑实测） | — |
+> | 收藏专项 | 45 例 | **68 例**（`test_favorites_page.py` 46 + `test_douyin_favorites.py` 22） | +23 |
+> | 回归守护（新增） | — | **7 例**（`test_ui_window_cleanup.py` 4 + `test_no_real_network.py` 3） | +7 |
+> | 安装包 | 74.7 MB | **73.1 MB**（76,670,375 B） | -1.6 MB |
+> | ruff | 0 error | **0 error**（改动文件） | 持平 |
 
 ## 0.5.0 (2026-12-14) — 影视页：MacCMS 聚合（BeyondTV 基础功能移植）
 

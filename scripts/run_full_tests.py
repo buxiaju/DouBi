@@ -13,6 +13,7 @@ CI 已于 2026-11 整体移除，该口径随之删除——历史基线见 CHAN
 
 ``local``（默认）
     本地装齐 extras，排除 `test_theme_apply_gui.py`。
+    0.5.1 基线：**1790 passed / 8 skipped**，约 4m40s。
     0.3.1 基线：**913 passed / 7 skipped**，164.67s / 181.81s 两次实测
     （948 收集 − 28 排除 = 920）。
     用途：发版前拿准确回归数字，写进 CHANGELOG / Release 正文。
@@ -65,10 +66,9 @@ def main() -> int:
     if args.mode == "local":
         argv = ["-q", f"--ignore={SLOW_GUI_FILE}"]
         print(f"[run_full_tests] mode=local: excluding {SLOW_GUI_FILE}")
-        print("[run_full_tests] 0.3.4 baseline: 1298 passed / 7 skipped / ~95s "
-              "(0.3.3 was 1269/7, 0.3.2 was 1243/7)")
-        print("[run_full_tests] 0.3.3 baseline: 1269 passed / 7 skipped / ~87s "
-              "(0.3.2 was 1243/7, 0.3.1 was 913/7)")
+        print("[run_full_tests] 0.5.1 baseline: 1790 passed / 8 skipped / ~4m40s")
+        print("[run_full_tests] history: 0.3.4 was 1298/7 ~95s | "
+              "0.3.11 was 1567/8 13m18s | 0.5.0 was 1760/8")
     else:
         argv = ["-q", SLOW_GUI_FILE]
         print(f"[run_full_tests] mode=gui-slow: running {SLOW_GUI_FILE} only")
