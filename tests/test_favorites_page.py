@@ -57,6 +57,30 @@ def page(qapp, monkeypatch, tmp_path):
     return cls()
 
 
+@pytest.fixture()
+def logged_in_page(page, monkeypatch, tmp_path):
+    """已登录态的 FavoritesPage（cookie 解析打桩，不碰真实 cookie 文件）。
+
+    没有这层打桩，用例的结果就取决于**跑测试的机器上有没有登录态**
+    ——本机有 cookie 时拉取会被放行，CI 上没有 cookie 时会撞上
+    need_login 守卫提前 return，同样的断言两台机器结论相反。
+
+    ``_run_async`` 也一并打桩成「只关协程、不执行」：任何意外走到
+    派发路径的用例都**不会真的联网**。需要统计请求次数的用例自己
+    覆盖成计数版本即可。
+    """
+    fake = tmp_path / "fake_cookies.txt"
+    fake.write_text("x=1", encoding="utf-8")
+    monkeypatch.setattr(
+        page, "_resolve_douyin_cookies", lambda: fake,
+    )
+    monkeypatch.setattr(
+        page, "_resolve_bilibili_cookies", lambda: str(fake),
+    )
+    monkeypatch.setattr(page, "_run_async", lambda coro: coro.close())
+    return page
+
+
 # ---------------------------------------------------------------------------
 # 工厂 / 常量 / i18n（无 Qt 也有价值）
 # ---------------------------------------------------------------------------
@@ -537,3 +561,367 @@ class TestBiliWebApiAdapters:
             assert any("up_mid=42" in u for u in hits)
 
         asyncio.run(_drive())
+
+
+# ---------------------------------------------------------------------------
+# 0.5.1 缺陷修复回归（收藏功能专项）
+#
+# 这些用例 pin 住的是**真实载荷**下的行为：字段名取自平台实际返回
+# （``collects_name`` / ``aweme_info`` 包装），而不是夹具里手写的
+# 理想化 key——旧实现就是在「夹具好看、真实数据空白」上翻的车。
+# ---------------------------------------------------------------------------
+
+
+class TestFavoritesRealPayload:
+    """真实平台载荷下的表格渲染。"""
+
+    def test_collects_name_column_not_blank(self, page):
+        """抖音收藏夹的真实字段是 ``collects_name``。
+
+        旧实现只认 ``collect_name``，于是**名称列整列空白**——用户
+        看到的是一列 ID 和一列空标题，完全不知道哪个收藏夹是哪个。
+        """
+        page._kind_tabs.setCurrentItem("favorites")
+        page._rows = [{
+            "collects_id": "C1",
+            "collects_name": "我的收藏夹1",
+            "video_count": 42,
+        }]
+        page._populate_table()
+        assert page.table.item(0, 0).text() == "我的收藏夹1"
+        assert page.table.item(0, 1).text() == "C1"
+
+    def test_legacy_collect_name_still_accepted(self, page):
+        """旧键保留兜底——其他端点变体不该因此渲染空白。"""
+        page._kind_tabs.setCurrentItem("favorites")
+        page._rows = [{"collect_name": "旧键收藏夹", "collects_id": "C2"}]
+        page._populate_table()
+        assert page.table.item(0, 0).text() == "旧键收藏夹"
+
+    def test_wrapped_video_row_enables_download_actions(self, page):
+        """被 ``aweme_info`` 包装的视频行仍要有 ID / 链接 / 可用动作。
+
+        平台有时把 aweme 装在信封里。解包发生在 webapi 层（见
+        ``test_douyin_favorites.py``），GUI 拿到的是已解包的行；这条
+        用例锁住「解包后 GUI 必须识别得出直链」。
+        """
+        page._kind_tabs.setCurrentItem("videos")
+        page._rows = [{
+            "aweme_id": "730",
+            "desc": "一个视频",
+            "share_url": "https://www.douyin.com/video/730",
+        }]
+        page._populate_table()
+        assert page.table.item(0, 0).text() == "一个视频"
+        assert page.table.item(0, 1).text() == "730"
+        assert page.table.item(0, 3).text().endswith("/video/730")
+
+        page.set_task_manager(object())
+        entries = page._menu_actions_for(page._rows[0], "videos")
+        assert entries == [
+            ("下载", True), ("复制链接", True), ("在浏览器中打开", True),
+        ]
+
+
+class TestFavoritesStateHygiene:
+    """状态卫生：切类型 / 切平台 / 并发响应的正确性。"""
+
+    def test_switch_kind_clears_previous_rows(self, page):
+        """切类型必须清旧表——两类行结构不同，留着会让右键走火。"""
+        page._kind_tabs.setCurrentItem("favorites")
+        page._rows = [{"collects_name": "抖音收藏夹", "collects_id": "C1"}]
+        page._populate_table()
+
+        page._kind_tabs.setCurrentItem("mix")
+        assert page._rows == []
+        assert page.table.rowCount() == 0
+
+    def test_switch_kind_refreshes_even_when_previous_result_was_empty(
+        self, logged_in_page, monkeypatch,
+    ):
+        """上一类是**空结果**时，切类型也必须重新拉取。
+
+        旧实现看 ``self._rows`` 是否非空，空结果时切类型**静默无反应**
+        ——用户按了刷新、拿到空列表，切到别的类型却什么都没发生。
+        """
+        logged_in_page._has_loaded = True
+        logged_in_page._rows = []          # 上一类是空结果
+        calls = []
+        logged_in_page._run_async = lambda coro: (calls.append(1), coro.close())
+
+        logged_in_page._kind_tabs.setCurrentItem("mix")
+        assert len(calls) == 1
+
+    def test_switch_kind_before_any_load_does_not_fetch(self, page, monkeypatch):
+        """从未加载过时切类型不应发请求——没有数据就没有可换的东西。"""
+        calls = []
+        page._run_async = lambda coro: (calls.append(1), coro.close())
+
+        page._kind_tabs.setCurrentItem("mix")
+        assert not calls
+
+    def test_switch_platform_clears_collect_id_input(self, page):
+        """切平台必须清空 ID 输入框。
+
+        抖音的 ``collects_id`` 与 B 站的 ``fid`` 是两套命名空间；
+        留着旧值会让用户拿抖音 ID 去查 B 站收藏夹——请求能发出去，
+        但结果必然是错的，而且没有报错提示。
+        """
+        page._collect_id_input.setText("C9-douyin")
+        page._platform_tabs.setCurrentItem("bilibili")
+        assert page._collect_id_input.text() == ""
+
+    def test_switch_platform_keeps_platform_specific_empty_hint(self, page):
+        """切平台后空态文案要跟着换（B 站要提示先登录）。"""
+        page._platform_tabs.setCurrentItem("bilibili")
+        assert "B 站" in page._empty_state._subtitle.text()
+
+    def test_drill_down_fires_single_request(self, logged_in_page, monkeypatch):
+        """下钻收藏夹只能发**一次**请求。
+
+        ``setCurrentItem`` 本身会触发一次刷新，旧代码在切换之后又显式
+        调一次 ``_on_refresh``——同一份数据连发两个请求，慢的那个响应
+        还能把新状态盖掉。
+        """
+        logged_in_page._has_loaded = True
+        logged_in_page._kind_tabs.setCurrentItem("favorites")
+        logged_in_page._rows = [{"collects_name": "夹", "collects_id": "C9"}]
+
+        calls = []
+        logged_in_page._run_async = lambda coro: (calls.append(1), coro.close())
+
+        logged_in_page._drill_into_videos(logged_in_page._rows[0])
+        assert logged_in_page._current_kind() == "videos"
+        assert logged_in_page._collect_id_input.text() == "C9"
+        assert len(calls) == 1
+
+    def test_drill_down_bili_fires_single_request(self, logged_in_page, monkeypatch):
+        """B 站下钻同样只能发一次请求。"""
+        logged_in_page._has_loaded = True
+        logged_in_page._platform_tabs.setCurrentItem("bilibili")
+        logged_in_page._bili_kind_tabs.setCurrentItem("bili_folders")
+        logged_in_page._rows = [{"title": "我的收藏", "fid": "123"}]
+
+        calls = []
+        logged_in_page._run_async = lambda coro: (calls.append(1), coro.close())
+
+        logged_in_page._drill_into_bili_contents(logged_in_page._rows[0])
+        assert logged_in_page._current_kind() == "bili_contents"
+        assert logged_in_page._collect_id_input.text() == "123"
+        assert len(calls) == 1
+
+
+class TestFavoritesLoginHint:
+    """登录态失效的引导（抖音侧此前完全丢失该提示）。"""
+
+    def test_douyin_need_login_hint_reaches_gui(self, page, monkeypatch):
+        """抖音侧必须把 ``hint=need_login`` 透传给 GUI。
+
+        旧实现没给 ``collect_favorites_async`` 传 ``error_sink``，平台
+        回 401 时这个提示被丢在门外，用户只看到「暂无内容」——而真相
+        是登录过期了，该去设置页重新登录。
+        """
+        import doubi.cli.main as cli
+
+        seen: dict = {}
+
+        async def _fake_collect(**kwargs):
+            seen.update(kwargs)
+            sink = kwargs.get("error_sink")
+            if sink is not None:
+                sink["hint"] = "need_login"
+                sink["reason"] = "HTTP 401"
+            return []
+
+        monkeypatch.setattr(cli, "collect_favorites_async", _fake_collect)
+        page._run_async = lambda coro: coro.close()
+
+        asyncio.run(page._run_favorites("favorites", "", page._refresh_seq))
+        assert seen.get("error_sink") is not None
+        assert page._stack.currentWidget() is page._error_state
+        assert "抖音" in page._error_state._title.text()
+
+    def test_douyin_empty_result_without_hint_is_empty_state(self, page, monkeypatch):
+        """没有 need_login 提示的空结果 → 空态，不是错误态。"""
+        import doubi.cli.main as cli
+
+        async def _fake_collect(**kwargs):
+            return []
+
+        monkeypatch.setattr(cli, "collect_favorites_async", _fake_collect)
+        page._run_async = lambda coro: coro.close()
+
+        asyncio.run(page._run_favorites("favorites", "", page._refresh_seq))
+        assert page._stack.currentWidget() is page._empty_state
+
+
+class TestFavoritesStaleResponse:
+    """并发响应：旧响应不得盖掉新数据。"""
+
+    def test_stale_response_is_discarded(self, page, monkeypatch):
+        """过期代次的响应必须整体丢弃（不写表格、不改状态）。"""
+        page._refresh_seq = 5
+        assert page._stale(4) is True
+        assert page._stale(5) is False
+
+    def test_blocked_refresh_does_not_invalidate_inflight_request(self, logged_in_page):
+        """被守卫挡下的刷新**不得**作废在飞的那一轮。
+
+        代次只在**真正派发**时自增。若在守卫之前就自增，用户切到一个
+        缺 ID 的类型（比如抖音「收藏夹视频」没填 ID），会把上一轮已经
+        成功拿到的数据判成过期丢掉——白拉一次。
+        """
+        logged_in_page._refresh_seq = 3
+        logged_in_page._kind_tabs.setCurrentItem("videos")
+        logged_in_page._collect_id_input.setText("")     # 缺 ID → 守卫拦下
+        logged_in_page._on_refresh()
+        # 守卫拦下：没有派发 → 代次不变 → 在飞的那轮（seq=3）仍然有效
+        assert logged_in_page._refresh_seq == 3
+        assert logged_in_page._stale(3) is False
+
+    def test_dispatched_refresh_invalidates_previous(self, logged_in_page):
+        """真正派发的新一轮 → 上一轮作废。"""
+        logged_in_page._has_loaded = True
+        logged_in_page._refresh_seq = 3
+        logged_in_page._run_async = lambda coro: coro.close()
+        logged_in_page._on_refresh()
+        assert logged_in_page._refresh_seq == 4
+        assert logged_in_page._stale(3) is True
+        assert logged_in_page._stale(4) is False
+
+    def test_finish_load_alone_does_not_mark_page_as_loaded(self, page):
+        """只有收尾（没派发）不算「本页用过」。
+
+        判据落在**派发处**而不是收尾处：拉取失败（未登录 / 断网）也算
+        「用户已经用过这一页」，切类型理应重新拉一次，而不是停在空态。
+        """
+        assert page._has_loaded is False
+        page._finish_load([], kind_names={})
+        assert page._has_loaded is False   # 只收尾没派发 → 不算
+
+    def test_failed_load_still_counts_as_used(self, logged_in_page):
+        """派发后失败（未登录 / 断网）也算「本页用过」→ 切类型会重试。
+
+        走真实的 ``_on_refresh`` → ``_run_favorites`` 路径：请求真的发起、
+        真的抛错。失败不撤销「本页用过」这个事实——用户确实按过刷新，
+        换类型就该换数据。
+
+        ``collect_favorites_async`` 被换成本地抛错的桩，**不联网**。
+        这里让 ``_run_async`` 真跑协程（桩在发请求前就抛错）。
+        """
+        import asyncio
+
+        import doubi.cli.main as cli
+
+        async def _boom(**kwargs):
+            raise RuntimeError("network down")
+
+        orig = cli.collect_favorites_async
+        cli.collect_favorites_async = _boom
+        try:
+            logged_in_page._has_loaded = False
+            logged_in_page._run_async = lambda coro: asyncio.run(coro)
+            logged_in_page._on_refresh()
+        finally:
+            cli.collect_favorites_async = orig
+
+        # 派发已经发生（代次自增）→ 本页算用过
+        assert logged_in_page._refresh_seq == 1
+        assert logged_in_page._has_loaded is True
+        # 失败被转成错误态，而不是把异常抛到调用方
+        assert logged_in_page._stack.currentWidget() is logged_in_page._error_state
+
+    def test_out_of_order_response_cannot_overwrite_newer_data(
+        self, logged_in_page,
+    ):
+        """后发起的响应先回来时，先发起的那个后到也不能盖掉新数据。
+
+        真实并发场景：用户连按两次刷新（或切类型触发了新的一轮），
+        两个请求在飞。先发起的那个**后**回来——它带的是旧数据，
+        必须被代次判定作废。
+        """
+        logged_in_page._has_loaded = True
+
+        # 第一轮派发
+        logged_in_page._on_refresh()
+        first_seq = logged_in_page._refresh_seq
+        # 第二轮派发（用户又按了一次刷新）
+        logged_in_page._on_refresh()
+        second_seq = logged_in_page._refresh_seq
+
+        assert first_seq == 1 and second_seq == 2
+        # 第一轮的响应此刻才回来 —— 已被代次判定为过期
+        assert logged_in_page._stale(first_seq) is True
+        assert logged_in_page._stale(second_seq) is False
+
+    def test_response_from_old_context_cannot_land_under_new_tab(
+        self, logged_in_page,
+    ):
+        """切类型后，上一类的在飞响应**不得**写进新类型的表格。
+
+        这是代次管不了的洞：切到缺 ID 的类型时，守卫拦下刷新 →
+        **没有派发** → 代次不变 → 上一类的响应落地时「代次仍然匹配」，
+        于是「收藏夹」的行被写进「收藏夹视频」tab——正是本次修复要消灭
+        的「错位 record」。上下文令牌（``platform:kind``）按上下文判定，
+        不受「有没有派发」影响。
+        """
+        import doubi.cli.main as cli
+
+        async def _fake_collect(**kwargs):
+            return [{"collects_id": "C1", "collects_name": "我的收藏夹1"}]
+
+        captured: list = []
+        logged_in_page._run_async = lambda coro: captured.append(coro)
+
+        orig = cli.collect_favorites_async
+        cli.collect_favorites_async = _fake_collect
+        try:
+            # 1) 在「收藏夹」页发起一轮请求（还在飞）
+            logged_in_page._kind_tabs.setCurrentItem("favorites")
+            logged_in_page._on_refresh()
+            assert len(captured) == 1
+
+            # 2) 切到「收藏夹视频」——没填 ID → 守卫拦下，不会派发新请求
+            logged_in_page._kind_tabs.setCurrentItem("videos")
+            logged_in_page._collect_id_input.setText("")
+            logged_in_page._on_refresh()
+            assert len(captured) == 1      # 确实没有派发第二轮
+
+            # 3) 上一轮（收藏夹）的响应此刻才回来
+            asyncio.run(captured[0])
+        finally:
+            cli.collect_favorites_async = orig
+
+        # 旧上下文的行不得落到新 tab 下
+        assert logged_in_page._rows == []
+        assert logged_in_page._current_kind() == "videos"
+
+    def test_context_token_tracks_platform_and_kind(self, logged_in_page):
+        """上下文令牌 = ``platform:kind``，切平台 / 切类型都会变。"""
+        assert logged_in_page._context_token() == "douyin:favorites"
+        logged_in_page._kind_tabs.setCurrentItem("mix")
+        assert logged_in_page._context_token() == "douyin:mix"
+        logged_in_page._platform_tabs.setCurrentItem("bilibili")
+        assert logged_in_page._context_token() == "bilibili:bili_folders"
+
+    def test_drill_down_when_cookie_missing_does_not_double_fetch(
+        self, logged_in_page, monkeypatch,
+    ):
+        """未登录时下钻收藏夹不得连发两次请求。
+
+        cookie 守卫会把切 tab 触发的刷新挡下来（不派发 → 代次不变），
+        这时下钻处必须**只补一次**刷新，不能补两次。
+        """
+        monkeypatch.setattr(logged_in_page, "_resolve_douyin_cookies", lambda: None)
+        logged_in_page._has_loaded = True
+        logged_in_page._kind_tabs.setCurrentItem("favorites")
+        logged_in_page._rows = [{"collects_name": "夹", "collects_id": "C9"}]
+
+        calls = []
+        logged_in_page._run_async = lambda coro: (calls.append(1), coro.close())
+
+        logged_in_page._drill_into_videos(logged_in_page._rows[0])
+        assert logged_in_page._current_kind() == "videos"
+        assert logged_in_page._collect_id_input.text() == "C9"
+        # 未登录 → 两轮都被守卫拦下 → 一次请求都不该发
+        assert not calls

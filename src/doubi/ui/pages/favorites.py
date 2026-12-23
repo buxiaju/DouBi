@@ -51,8 +51,17 @@ BILI_FAV_KINDS = [
 
 #: 每类行的展示字段（按顺序取第一个非空键——平台原始 dict 的键名
 #: 各端点不一致，防御式取值与热榜页同策略）。
+#:
+#: **键名以平台真实载荷为准**：``/aweme/v1/web/collects/list/`` 返回的是
+#: ``collects_name``（不是 ``collect_name``）——CLI 的 JSONL 输出与
+#: ``tests/test_douyin_favorites.py`` 的夹具都用 ``collects_name``。旧代码
+#: 只认 ``collect_name``，于是收藏夹列表的「名称」列**整列空白**（0.5.1 修）。
+#: 旧键保留在后面兜底，兼容可能存在的其他端点变体。
 KIND_ROW_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
-    "favorites": {"name": ("collect_name", "name", "title"), "id": ("collects_id",)},
+    "favorites": {
+        "name": ("collects_name", "collect_name", "name", "title"),
+        "id": ("collects_id",),
+    },
     "videos":    {"name": ("desc", "title"), "id": ("aweme_id",)},
     "mix":       {"name": ("mix_name", "name", "title"), "id": ("mix_id",)},
     "music":     {"name": ("mc_name", "name", "title"), "id": ("mc_id",)},
@@ -66,6 +75,7 @@ def build_favorites_widgets():
     from PySide6.QtWidgets import (
         QApplication,
         QHBoxLayout,
+        QHeaderView,
         QMenu,
         QMessageBox,
         QStackedWidget,
@@ -114,6 +124,14 @@ def build_favorites_widgets():
             self._task_manager = None
             #: Set by ``main_window``: 跳设置页登录用（可选）。
             self._open_settings = None
+            #: 本页是否已经完成过一次拉取。切类型时据此决定要不要跟着
+            #: 刷新——旧代码看 ``self._rows`` 是否非空，于是「上一类是空
+            #: 结果」时切类型静默无反应。
+            self._has_loaded = False
+            #: 拉取代次（单调计数）。每次发起拉取自增，响应回来时对照：
+            #: 代次不匹配说明期间又发起了新的一轮，这轮结果作废——旧实现
+            #: 两个响应都会写表格，慢的那次能把新数据盖掉。
+            self._refresh_seq = 0
             self._build_ui()
             subscribe_theme(self, lambda: None)
 
@@ -209,6 +227,17 @@ def build_favorites_widgets():
             self.table.setEditTriggers(TableWidget.NoEditTriggers)
             self.table.setSelectionBehavior(TableWidget.SelectRows)
             self.table.verticalHeader().setDefaultSectionSize(32)
+            # 列宽（与历史页同策略）：「名称」是唯一 Stretch 的列，吃掉
+            # 剩余宽度——收藏夹名 / 视频标题长度差异极大，固定宽度必然把
+            # 「我的收藏夹1」截成「我的收…」，而名称正是这一页最该看清的
+            # 字段。其余三列给固定宽度：ID 是长数字（截断不影响辨识）、
+            # 类型是短标签、链接是 URL。
+            header = self.table.horizontalHeader()
+            header.setStretchLastSection(False)
+            for _col, _w in ((1, 200), (2, 132), (3, 300)):
+                header.setSectionResizeMode(_col, QHeaderView.Fixed)
+                self.table.setColumnWidth(_col, _w)
+            header.setSectionResizeMode(0, QHeaderView.Stretch)
             self.table.setContextMenuPolicy(Qt.CustomContextMenu)
             self.table.customContextMenuRequested.connect(
                 self._on_table_context_menu,
@@ -328,6 +357,27 @@ def build_favorites_widgets():
 
         # ---- 数据流 ----------------------------------------------------
 
+        def _empty_hint(self) -> tuple[str, str]:
+            """空态文案：随平台变（抖音 / B 站的第一步动作不同）。"""
+            if self._current_platform() == "bilibili":
+                return (
+                    "尚未加载",
+                    "点「刷新」列出你的 B 站收藏夹（需先在设置页登录 B 站）。",
+                )
+            return ("尚未加载", "点「刷新」拉取收藏数据。")
+
+        def _clear_table(self) -> None:
+            """清空数据行与统计条。
+
+            ``self._rows = []`` 只清了内存里的 record 列表，**表格控件
+            里旧行还在**（``QTableWidget`` 不跟 ``_rows`` 联动）。切平台
+            / 切类型时若只清一半，切过去的瞬间表格里还是上一类的行，
+            右键菜单对着错位 record 走火。
+            """
+            self._rows = []
+            self.table.setRowCount(0)
+            self._stat_hits.set_value(0)
+
         def _on_platform_changed(self, route_key: str) -> None:
             self._platform = route_key
             douyin = route_key == "douyin"
@@ -335,30 +385,57 @@ def build_favorites_widgets():
             self._bili_kind_tabs.setVisible(not douyin)
             # 切平台必须清掉旧表：两平台的行结构 / 字段完全不同，
             # 留着旧数据只会让右键菜单对着错位 record 走火。
-            self._rows = []
-            self._stat_hits.set_value(0)
+            self._clear_table()
             self._stack.setCurrentWidget(self._empty_state)
+            # ID 输入框也要清：抖音的 collects_id 与 B 站的 fid 是两套
+            # 命名空间，留着旧值会让用户拿抖音 ID 去查 B 站收藏夹。
+            self._collect_id_input.clear()
             self._sync_collect_id_visibility()
             # 空态文案随平台变，引导第一步动作。
-            self._empty_state.set_text(
-                "尚未加载",
-                "点「刷新」拉取收藏数据。"
-                if douyin
-                else "点「刷新」列出你的 B 站收藏夹（需先在设置页登录 B 站）。",
-            )
+            self._empty_state.set_text(*self._empty_hint())
 
         def _on_kind_changed(self, route_key: str) -> None:
             self._kind = route_key
             self._sync_collect_id_visibility()
-            # 切类型即刷新：各类型的行结构完全不同，留着旧表只会误导。
-            if self._rows:
-                self._on_refresh()
+            self._on_kind_switched()
 
         def _on_bili_kind_changed(self, route_key: str) -> None:
             self._bili_kind = route_key
             self._sync_collect_id_visibility()
-            if self._rows:
+            self._on_kind_switched()
+
+        def _on_kind_switched(self) -> None:
+            """切类型（抖音 / B 站共用）：清旧表 + 按需刷新。
+
+            三处旧行为都是缺陷：
+
+            * **旧表不清**——各类型的行结构完全不同，上一类的 record 挂
+              在新类型的 tab 上，右键菜单会对着错位 record 走火。
+            * **只在 ``self._rows`` 非空时刷新**——上一类拉了个空结果
+              （比如「收藏夹」为空）时，切类型**什么都不发生**，用户
+              看到的还是「尚未加载」。改用「本页已经加载过一次」判断：
+              用户只要按过一次刷新，换类型就该跟着换数据。
+            * **在飞的旧响应会落到新 tab 下**——切类型时若新类型缺 ID
+              （没派发新请求），上一类的响应回来后仍被接受，于是「收藏夹」
+              的行被写进「收藏夹视频」tab。``_context`` 令牌就是防这个的：
+              响应落地时先核对「我是为哪个 platform+kind 发的」。
+            """
+            self._clear_table()
+            self._stack.setCurrentWidget(self._empty_state)
+            self._empty_state.set_text(*self._empty_hint())
+            if self._has_loaded:
                 self._on_refresh()
+
+        def _reset_loading_ui(self) -> None:
+            """停掉加载动画、恢复刷新按钮——**不**切换 stack 当前页。
+
+            用于「守卫提前返回」的分支（缺 ID / 未登录）：此时本次拉取
+            根本没发出去，但上一轮可能还在飞——它的响应会被代次判定作废
+            （不碰 UI），所以加载动画必须在这里收掉，否则会一直转下去、
+            刷新按钮一直灰着。
+            """
+            self._loading_state.stop()
+            self.refresh_btn.setEnabled(True)
 
         def _on_refresh(self) -> None:
             platform = self._current_platform()
@@ -367,6 +444,7 @@ def build_favorites_widgets():
             if platform == "douyin":
                 cookies = self._resolve_douyin_cookies()
                 if kind == "videos" and not collect_id:
+                    self._reset_loading_ui()
                     toast_warning(
                         self, "缺少收藏夹 ID",
                         "先在「收藏夹」列表里右键「查看收藏夹视频」，或手填收藏夹 ID。",
@@ -375,6 +453,7 @@ def build_favorites_widgets():
             else:
                 cookies = self._resolve_bilibili_cookies()
                 if kind == "bili_contents" and not collect_id:
+                    self._reset_loading_ui()
                     toast_warning(
                         self, "缺少收藏夹 ID",
                         "先在「收藏夹」列表里右键「查看收藏夹内容」，或手填 fid。",
@@ -387,20 +466,49 @@ def build_favorites_widgets():
             self._loading_state.start()
             self._stack.setCurrentWidget(self._loading_state)
             self.refresh_btn.setEnabled(False)
+            # 本页发起过一次拉取 → 之后切类型都跟着刷新。放在**派发**处
+            # 而不是收尾处：拉取失败（未登录 / 断网）也算「用户已经用过
+            # 这一页」，切类型理应重新拉一次，而不是停在空态。
+            self._has_loaded = True
+            # 代次**只在真正派发时**自增。这是关键：被守卫挡下的那次
+            # 调用（缺 ID / 未登录）没有发请求，不该作废在飞的那一轮——
+            # 否则用户切到一个缺 ID 的类型，就会把上一轮的有效数据丢掉。
+            self._refresh_seq += 1
+            # 记下这一轮是**为哪个上下文**发的。响应落地时拿它核对
+            # 当前上下文：用户切了平台 / 类型，这一轮就作废。
+            context = self._context_token()
             try:
                 if platform == "bilibili":
                     self._run_async(
-                        self._run_bili(kind, collect_id, cookies)
+                        self._run_bili(
+                            kind, collect_id, cookies,
+                            self._refresh_seq, context,
+                        )
                     )
                 else:
-                    self._run_async(self._run_favorites(kind, collect_id))
+                    self._run_async(
+                        self._run_favorites(
+                            kind, collect_id, self._refresh_seq, context,
+                        )
+                    )
             except Exception as exc:
                 logger.exception("favorites list failed: %s", exc)
                 self._show_error_state(str(exc), platform=platform)
 
-        async def _run_favorites(self, kind: str, collect_id: str) -> None:
+        def _context_token(self) -> str:
+            """当前上下文的标识：``platform:kind``。
+
+            响应落地时用它判断「我还是用户要看的那一类吗」。切平台 /
+            切类型都会让它变——与「有没有派发新请求」无关。
+            """
+            return f"{self._current_platform()}:{self._current_kind()}"
+
+        async def _run_favorites(
+            self, kind: str, collect_id: str, seq: int = 0, context: str = "",
+        ) -> None:
             from doubi.cli.main import collect_favorites_async
 
+            sink: dict = {}
             try:
                 rows = await collect_favorites_async(
                     kind=kind,
@@ -409,9 +517,20 @@ def build_favorites_widgets():
                     cookies_file=self._resolve_douyin_cookies(),
                     proxy=self._cfg.proxy,
                     timeout=15.0,
+                    error_sink=sink,
                 )
             except Exception as exc:  # noqa: BLE001 - reported to user
-                self._show_error_state(str(exc))
+                if not self._stale(seq, context):
+                    self._show_error_state(str(exc))
+                return
+            if self._stale(seq, context):
+                return
+            # 登录态失效时平台回 401 / 空列表；``error_sink`` 带着
+            # ``hint=need_login``。旧代码没传 sink，这个提示被丢在门外，
+            # 用户只看到「暂无内容」——而真相是登录过期了。该提示与
+            # B 站侧的处理方式对齐（都走 need_login 引导态）。
+            if not rows and sink.get("hint") == "need_login":
+                self._show_error_state("", need_login=True, platform="douyin")
                 return
             self._finish_load(rows, kind_names={kind: self._douyin_kind_name(kind)})
 
@@ -421,7 +540,29 @@ def build_favorites_widgets():
 
             return FAVORITES_KIND_NAMES.get(kind, kind)
 
-        async def _run_bili(self, kind: str, fid: str, cookies: str) -> None:
+        def _stale(self, seq: int, context: str = "") -> bool:
+            """本次响应是否已过期。
+
+            两条判据，**任一**命中即作废：
+
+            * **上下文变了**（``context`` 与当前 ``platform:kind`` 不符）
+              ——用户切了平台 / 类型，这一轮的数据属于旧上下文。切类型时
+              若新类型缺 ID（没派发新请求），代次并不会变，只有这条能
+              拦住「旧行落到新 tab」。
+            * **代次不匹配**（期间又派发过新一轮）——旧数据不能盖新数据。
+
+            过期响应必须整体丢弃——它写进表格会盖掉用户要看的内容。
+            """
+            if context and context != self._context_token():
+                return True
+            if not seq or seq == self._refresh_seq:
+                return False
+            return True
+
+        async def _run_bili(
+            self, kind: str, fid: str, cookies: str, seq: int = 0,
+            context: str = "",
+        ) -> None:
             from ...platforms.bilibili.webapi import BilibiliWebAPI
 
             api = BilibiliWebAPI(
@@ -437,11 +578,14 @@ def build_favorites_widgets():
                     )
             except Exception as exc:  # noqa: BLE001 - reported to user
                 logger.exception("bilibili favorites failed: %s", exc)
-                self._show_error_state(str(exc), platform="bilibili")
+                if not self._stale(seq, context):
+                    self._show_error_state(str(exc), platform="bilibili")
                 return
             finally:
                 await api.close()
 
+            if self._stale(seq, context):
+                return
             err = sink.get("error") or ""
             if not rows and err == "need_login":
                 self._show_error_state("", need_login=True, platform="bilibili")
@@ -640,10 +784,15 @@ def build_favorites_widgets():
                 toast_warning(self, "缺少收藏夹 ID", "这一行没有 collects_id 字段。")
                 return
             self._collect_id_input.setText(collects_id)
+            # 切 tab 会触发 currentItemChanged → _on_kind_changed →
+            # _on_kind_switched →（本页已加载过）自动刷新一次。旧代码在
+            # 这里**又**显式刷一次，同一份数据连发两个请求——而且
+            # ``asyncio.run`` 路径是同步跑完的，第二个响应会盖掉第一个
+            # 的状态。用 ``_refresh_seq`` 判定：tab 切换已经刷过就不要再刷。
+            seq = self._refresh_seq
             self._kind_tabs.setCurrentItem("videos")
-            # setCurrentItem 会触发 currentItemChanged → _on_kind_changed
-            # → 有行就刷新；但首次下钻时 _rows 可能还是空，保险起见直接刷。
-            self._on_refresh()
+            if self._refresh_seq == seq:
+                self._on_refresh()
 
         def _drill_into_bili_contents(self, record: dict) -> None:
             """B 站收藏夹行 → 切到「收藏夹内容」并填入 fid 刷新。"""
@@ -652,10 +801,11 @@ def build_favorites_widgets():
                 toast_warning(self, "缺少收藏夹 ID", "这一行没有 fid 字段。")
                 return
             self._collect_id_input.setText(fid)
+            # 同 _drill_into_videos：切 tab 已触发刷新就别再刷一次。
+            seq = self._refresh_seq
             self._bili_kind_tabs.setCurrentItem("bili_contents")
-            # setCurrentItem 触发 currentItemChanged → _on_bili_kind_changed
-            # → 有行就刷新；首次下钻 _rows 可能还是空，保险起见直接刷。
-            self._on_refresh()
+            if self._refresh_seq == seq:
+                self._on_refresh()
 
         def _enqueue_whole_bili_folder(self, record: dict) -> None:
             """B 站收藏夹行：拉全内容 → 确认 → 整包入队。

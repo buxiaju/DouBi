@@ -1340,12 +1340,25 @@ class DouyinWebAPI:
         ``collects_id`` is the value from :meth:`iter_collects`'s
         ``collects_id`` field. The platform returns ``aweme_list`` —
         plain aweme dicts identical in structure to ``mix_aweme`` and
-        ``user_post`` pages, so existing ``_extract_awemes`` machinery
-        handles the wrapping (``aweme`` / ``aweme_info`` keys).
+        ``user_post`` pages, but **sometimes wrapped** in an
+        ``aweme`` / ``aweme_info`` / ``aweme_detail`` envelope (the same
+        shape :func:`_extract_awemes` exists for).
+
+        The rows are unwrapped here — the other two aweme-list endpoints
+        (:meth:`iter_mix_awemes` / :meth:`iter_user_posts`) already do
+        this, but this one went through :meth:`_cursor_paginate`, which
+        returns the raw page items.  Leaving the envelope on meant every
+        row lacked ``aweme_id`` / ``desc``: the CLI emitted rows without
+        ``share_url`` and the GUI rendered a blank name column with all
+        three right-click actions disabled.
+
+        The unwrap keeps rows it cannot recognise (see
+        :func:`_unwrap_aweme_rows`) — this endpoint is a per-video
+        listing, so dropping rows would mean dropping data.
         """
         if not collects_id:
             return []
-        return await self._cursor_paginate(
+        rows = await self._cursor_paginate(
             "/aweme/v1/web/collects/video/list/",
             data_key="aweme_list",
             extra_params={
@@ -1357,6 +1370,7 @@ class DouyinWebAPI:
             max_count=max_count,
             error_sink=error_sink,
         )
+        return _unwrap_aweme_rows(rows)
 
     async def iter_collects_mix(
         self,
@@ -2168,6 +2182,33 @@ def _extract_awemes(items: list[Any]) -> list[dict[str, Any]]:
             if isinstance(value, dict) and value.get("aweme_id"):
                 out.append(value)
                 break
+    return out
+
+
+def _unwrap_aweme_rows(items: list[Any]) -> list[dict[str, Any]]:
+    """解信封，但**不丢行**——与 :func:`_extract_awemes` 的区别。
+
+    ``_extract_awemes`` 是给「整页都是 aweme」的端点用的：认不出的
+    条目直接丢掉（那些端点的数据里混着非视频条目，丢掉是对的）。
+
+    但「收藏夹视频」列表是**逐条视频**的清单：这里丢行等于吞数据。
+    所以本函数只做「有信封就拆信封」，认不出的行**原样保留**，
+    交给上层按字段取值（KIND_ROW_FIELDS 的多键兜底正是为此）。
+    """
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("aweme_id"):
+            out.append(item)
+            continue
+        unwrapped = None
+        for key in ("aweme", "aweme_info", "aweme_detail"):
+            value = item.get(key)
+            if isinstance(value, dict) and value.get("aweme_id"):
+                unwrapped = value
+                break
+        out.append(unwrapped if unwrapped is not None else item)
     return out
 
 

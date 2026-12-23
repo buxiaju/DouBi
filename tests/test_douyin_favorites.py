@@ -264,6 +264,43 @@ async def test_iter_collects_videos_returns_empty_for_blank_id(monkeypatch):
     assert call_count["n"] == 0
 
 
+async def test_iter_collects_videos_unwraps_aweme_envelope(monkeypatch):
+    """平台有时把 aweme 装在 ``aweme_info`` / ``aweme`` 信封里。
+
+    ``iter_collects_videos`` 走 ``_cursor_paginate``（原样返回 page
+    items），而另外两个 aweme 列表端点都过 ``_extract_awemes``。信封
+    没解 → 每行都缺 ``aweme_id`` / ``desc``：CLI 出的行没有
+    ``share_url``，GUI 渲染出空名称列 + 三个右键动作全灰。
+    """
+    api = DouyinWebAPI()
+
+    async def _fake(path, params, *, max_retries=3, error_sink=None):
+        return _page("aweme_list", [
+            {"aweme_info": {"aweme_id": "v1", "desc": "标题1"}},
+            {"aweme": {"aweme_id": "v2", "desc": "标题2"}},
+            _aweme_row("v3"),          # 已是裸 aweme，必须原样保留
+        ])
+
+    monkeypatch.setattr(api, "_request_json", _fake)
+
+    rows = await api.iter_collects_videos("c-1")
+    assert [r["aweme_id"] for r in rows] == ["v1", "v2", "v3"]
+    assert rows[0]["desc"] == "标题1"
+
+
+async def test_iter_collects_videos_keeps_unrecognised_rows(monkeypatch):
+    """认不出的行不能被静默丢掉——丢行等于吞数据。"""
+    api = DouyinWebAPI()
+
+    async def _fake(path, params, *, max_retries=3, error_sink=None):
+        return _page("aweme_list", [{"some_future_field": 1}])
+
+    monkeypatch.setattr(api, "_request_json", _fake)
+
+    rows = await api.iter_collects_videos("c-1")
+    assert len(rows) == 1
+
+
 async def test_iter_collects_mix_endpoint(monkeypatch):
     """``iter_collects_mix`` hits ``/aweme/v1/web/mix/listcollection/``
     with data_key ``mix_infos``."""
