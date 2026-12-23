@@ -579,7 +579,17 @@ class BilibiliWebAPI:
                     f"code={payload.get('code')} {payload.get('message') or ''}"
                 )
             return []
-        rows = payload.get("data") or []
+        # 0.5.2 实测（2026-12）：list-all 的 data 从裸数组改成了
+        # ``{"count": N, "list": [...]}``。旧代码 ``payload.get("data")``
+        # 拿到 dict 后直接迭代——迭代 dict 得到的是键名字符串
+        # （"count" / "list"），全被 ``isinstance(raw, dict)`` 滤掉，
+        # 于是「登录正常、请求 code=0、9 个收藏夹 → 0 行」的静默空列表。
+        # 兼容两种形状：裸 list（旧）与 {"count", "list"}（新）。
+        data = payload.get("data")
+        if isinstance(data, dict):
+            rows = data.get("list") or []
+        else:
+            rows = data or []
         return [self._adapt_fav_folder(raw) for raw in rows if isinstance(raw, dict)]
 
     @staticmethod

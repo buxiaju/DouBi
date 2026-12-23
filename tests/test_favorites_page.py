@@ -562,6 +562,53 @@ class TestBiliWebApiAdapters:
 
         asyncio.run(_drive())
 
+    def test_list_my_fav_folders_dict_payload(self, monkeypatch):
+        """0.5.2 真实载荷回归：list-all 的 data 改成 ``{"count", "list"}``。
+
+        实测（2026-12，B 站线上）data 已从裸数组变为
+        ``{"count": 9, "list": [...]}``。旧实现直接迭代 dict——迭代得到
+        键名字符串，全被 ``isinstance(raw, dict)`` 滤掉，9 个收藏夹静默
+        变 0 行（GUI 显示「暂无内容」且无任何 error）。本用例 pin 住：
+        新形状必须正常出 9 行，与旧形状（bare list）双兼容。
+        """
+        async def _drive():
+            from doubi.platforms.bilibili import webapi
+
+            class _FakeResp:
+                def __init__(self, payload):
+                    self._payload = payload
+
+                def json(self):
+                    return self._payload
+
+            class _FakeClient:
+                async def get(self, url, *_a, **_kw):
+                    if "nav" in url:
+                        return _FakeResp(
+                            {"code": 0, "data": {"isLogin": True,
+                                                 "mid": 42, "uname": "u"}},
+                        )
+                    return _FakeResp(
+                        {"code": 0, "message": "OK", "data": {
+                            "count": 2, "list": [
+                                {"id": 292372640, "fid": 2923726,
+                                 "title": "默认收藏夹", "media_count": 107},
+                                {"id": 3688286140, "fid": 36882861,
+                                 "title": "考研", "media_count": 21},
+                            ],
+                        }},
+                    )
+
+            api = webapi.BilibiliWebAPI(http_client=_FakeClient())
+            rows = await api.list_my_fav_folders()
+            assert len(rows) == 2
+            # media_id 仍取 ``id`` 字段（实测 fid 字段查不到 resource）。
+            assert rows[0]["fid"] == "292372640"
+            assert rows[0]["title"] == "默认收藏夹"
+            assert rows[0]["media_count"] == 107
+
+        asyncio.run(_drive())
+
 
 # ---------------------------------------------------------------------------
 # 0.5.1 缺陷修复回归（收藏功能专项）
