@@ -4,6 +4,7 @@
 >
 > | 版本 | 日期 | 一句话摘要 |
 > | --- | --- | --- |
+> | 0.5.3 | 2026-12-24 | 热榜显示修复 ×3（置顶条目显示「置顶」而非 0 / 抖音词行详情列合成搜索链接 / 空 word 行滤除）+ msToken mssdk 端点 /web/common→/web/report 修复 + 搜索页风控文案如实化 |
 > | 0.5.2 | 2026-12-23 | B 站收藏夹「暂无内容」真根因：list-all 接口 data 从裸数组改成 {"count","list"} 字典，迭代 dict 得键名被 isinstance 滤成静默 0 行；9 个收藏夹 0 报错丢失 |
 > | 0.5.1 | 2026-12-23 | 收藏功能真缺陷修复 ×8：收藏夹名称列空白 / 收藏夹视频行不可下载 / 抖音登录过期无引导 / 切类型不清表不刷新 / 切平台残留 ID / 下钻重复请求 / 旧响应落到新 tab / 名称列被截断；**全量测试 18m52s → 4m43s，跑到 88% 卡死修复** |
 > | 0.5.0 | 2026-12-14 | 影视页（MacCMS 聚合，BeyondTV 基础功能移植）：豆瓣热门 + 聚合搜索 + 选集下载；源管理入设置页；新 `maccms` 平台适配器 |
@@ -34,6 +35,90 @@
 > - **测试基线**（passed / skipped）→ 见每版段尾的「统计」表，或者直接读 [BUILD.md](BUILD.md) §6.5 / §7 的本地全量 + ci 双口径脚本。
 > - **构建产物基线**（体积 / SHA256）→ 见 [BUILD.md](BUILD.md) §6.5 的「实测基线速查表」。
 > - **检索**：编辑器用 `Ctrl+F` 搜版本号（如 `0.3.6` 或 `M6.48`）是最快的跳转方式。
+
+## 0.5.3 (2026-12-24) — 热榜显示修复 ×3 + msToken mssdk 端点修复 + 搜索风控文案如实化
+
+**需求**：用户实测反馈热榜页数据显示异常（截图：置顶条目热度显示 0、
+详情列整列空白、偶发整行空白）；随后排查出 msToken 实抓长期失效的
+隐藏 bug；搜索页风控文案按实测更新。
+
+### 一、热榜显示修复 ×3（ui/pages/hot.py + cli/main.py）
+
+**症状**（用户截图）：热榜页 ① 榜首「枝叶关情」热度列显示 0；② 抖音
+词行详情列整列空白（B 站行有链接）；③ 偶发整行空白。
+
+**根因**（三个独立缺陷）：
+
+- ① 抖音热榜对「置顶/头条」条目（`is_n1=True`）**不发热度值**——
+  `hot_value=0`、`position=None`，字段结构与普通行不同（少
+  `video_count`/`word_cover`，多 `is_n1`/`topic_info`）。GUI 把 0
+  直接渲染出来，被读成「没人气」。
+- ② `_populate_table` 的详情列只读 `row.get("share_url")`，而抖音词行
+  没有现成 share_url（`douyin_share_url` 的合成逻辑早在 row_actions
+  里，但显示层没走）——B 站 hotword 行在 webapi 层就自带合成 URL，
+  所以只有抖音列空白。
+- ③ 抖音 `word_list` 偶尔夹带 word 为空的过渡/占位记录，CLI 聚合与
+  GUI 渲染都没有过滤 → 整行空白。
+
+**修法**：
+
+- 置顶行（`is_n1` 或 `position is None` 且无 hot_value）热度列显示
+  「置顶」；B 站热搜词行（hot_value 平台恒 0）显示「—」而非误导性的 0；
+- 详情列改走 `share_url_for(row, platform)` 与右键菜单同源合成
+  （抖音词行 → `douyin.com/search/<word>`）；
+- CLI 聚合循环过滤 `word` 为空的行（CLI JSONL 与 GUI 同源受益）。
+
+**判据**：offscreen 渲染 dump——置顶行显示「置顶」、抖音词行详情列
+有 `douyin.com/search/...` 链接、B 站词行显示「—」；热榜相关 89 例
+测试全过。
+
+### 统计
+
+> | 口径 | 0.5.2 | **0.5.3** | 差量 |
+> | --- | --- | --- | --- |
+> | local 全量 | 1791 passed / 8 skipped | **1793 passed / 8 skipped**（0 失败） | +2（新增热榜回归测试） |
+> | local 全量耗时 | ~6m20s | **~6m00s** | 持平 |
+> | 热榜专项 | — | 50 例（`test_search_hot_pages.py` 11 + `test_douyin_hot.py` 38 + `test_search_hot_no_results.py` 搜索门） | +2 |
+> | ruff | 0 error | **0 error**（改动文件） | 持平 |
+
+> 注：0.5.3 的 msToken 修复与搜索文案修复于同版本提交（`03ca911` /
+> `b3b64b5` 已随 0.5.2 tag 后入库，本次一并随 0.5.3 安装包首发）。
+
+### 二、msToken mssdk 端点失效（platforms/douyin/sign/ms_token.py）
+
+**症状**：`MsTokenFetcher.fetch()` 长期失败——mssdk 返回 200 但
+Set-Cookie 为空（`mssdk POST 200 but no msToken Set-Cookie: []`），
+全链路退化为 182 位随机假 token。
+
+**根因**：mssdk `/web/common` 端点已下线。f2 0.0.1.7 conf.yaml 现用
+**`/web/report`**，且 strData blob 修订过（4036 字符，与旧版仅第 3865
+位一个字符差异）。这正是 ms_token.py 文档预言的「blob 过期」路径——
+模块文档里就写着重新逆向替换 blob 的四步预案。
+
+**修法**：`_MSSDK_API` → `/web/report`；`_MSSDK_STRDATA` 换 f2 当前
+blob（满足既有长度/前后缀 pin 测试，无需改 pin）。
+
+**判据**：fetch 返回 128 字符真 token；端到端链路 `_ensure_tokens`
+后 cookies 带 128 字符 msToken；ruff 0 error。
+
+**影响范围**：搜索/评论/收藏等所有带 msToken 校验的接口——此前一直
+在发假 token，真 token 恢复后这些接口的 403/风控概率显著下降。
+
+### 三、搜索页 verify_check 文案如实化（ui/pages/search.py）
+
+**背景**：0.3.6 的文案建议「在浏览器完成一次验证后重试」。
+
+**实测证伪**（2026-12-24，11 轮实验矩阵，探针存
+`.scratch/probe*_*.py`）：抖音已升级为「登录态 + 非真实浏览器环境」
+的搜索环境级拦截——新登录 cookie、4 种 UA、curl_cffi TLS 指纹、真
+msToken、新端点 `/aweme/v1/web/search/item/` 全部 verify_check；游客
+态反而过签名层（2483 请先登录）；浏览器验证状态无法回填客户端；自动
+化浏览器里滑块拖不动。唯一出结果路径 = 真实浏览器页面 JS 自签（CDP
+连用户 profile 副本首刷 16 条，第二次请求仍被拦）。
+
+**修法**：文案如实说明平台限制 + 给出可用替代（浏览器直接搜索 /
+B 站搜索），移除无效引导。CDP 浏览器搜索集成为可选项（技术验证已
+通过，产品化代价 1-2 天且翻页受限），暂缓。
 
 ## 0.5.2 (2026-12-23) — B 站收藏夹「暂无内容」：list-all 载荷结构变更的静默吞行
 
