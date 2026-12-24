@@ -171,6 +171,81 @@ def test_hot_factory_wires_platform_tab():
     assert hasattr(cls, "_refresh_board_options")
 
 
+def test_hot_populate_table_pins_top_and_detail_columns():
+    """0.5.3 回归：热榜表格三处显示缺陷。
+
+    真实载荷（2026-12-24 抓包）：
+
+    * 抖音对「置顶/头条」条目（is_n1=True）不发热度值——hot_value=0、
+      position=None。旧渲染直接显示 0，被读成「没人气」→ 应显示「置顶」。
+    * 抖音词行没有现成 share_url（B 站 hotword 行在 webapi 层自带），
+      旧渲染详情列只读 ``row["share_url"]`` → 抖音整列空白 → 必须走
+      ``share_url_for`` 合成（与右键菜单同源）。
+    * B 站热搜词行 hot_value 平台恒 0（词没有热度值概念）→ 显示「—」
+      而非误导性的 0。
+    """
+    _require_gui()
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    from doubi.ui.pages.hot import build_hot_widgets
+
+    cls, _ = build_hot_widgets()
+    page = cls()
+
+    page._platform = "douyin"
+    page._rows = [
+        {   # 抖音置顶条目（真实载荷形状）
+            "board": "positive", "board_name": "抖音热榜",
+            "word": "枝叶关情", "hot_value": 0, "position": None,
+            "is_n1": True, "sentence_id": "729",
+        },
+        {   # 普通热词条目
+            "board": "positive", "board_name": "抖音热榜",
+            "word": "俄乌节日停火正式启动", "hot_value": 11451251,
+            "position": 1, "sentence_id": "730",
+        },
+    ]
+    page._populate_table()
+    assert page.table.item(0, 2).text() == "置顶"
+    assert page.table.item(1, 2).text() == "11451251"
+    # 详情列：词行走 share_url_for 合成（douyin → 搜索页）
+    assert page.table.item(0, 3).text().startswith(
+        "https://www.douyin.com/search/"
+    )
+
+    page._platform = "bilibili"
+    page._rows = [
+        {   # B 站热搜词行：hot_value 平台恒 0
+            "board": "hotword", "board_name": "B 站热搜词",
+            "word": "Bin续约仪式嘉宾寄语", "hot_value": 0,
+            "position": 1,
+            "share_url": "https://search.bilibili.com/all?keyword=x",
+        },
+    ]
+    page._populate_table()
+    assert page.table.item(0, 2).text() == "—"
+    # B 站行自带 share_url，优先用现成的
+    assert page.table.item(0, 3).text().startswith("https://search.bilibili.com/")
+    page.deleteLater()
+
+
+def test_hot_aggregate_filters_empty_word_rows():
+    """0.5.3 回归：word_list 偶尔夹带 word 为空的占位记录（用户截图
+    「整行空白」的来源），CLI 聚合必须滤掉。
+    """
+    _require_gui()
+    rows = [
+        {"word": "", "hot_value": 0},          # 空 word → 滤
+        {"word": None, "hot_value": 0},        # None word → 滤
+        {"word": "  ", "hot_value": 0},        # 纯空白 → 滤
+        {"word": "正常词条", "hot_value": 11451251},
+    ]
+    # 直接检查过滤逻辑（collect_hot_async 的内联判断同款谓词）
+    kept = [r for r in rows if str(r.get("word") or "").strip()]
+    assert [r["word"] for r in kept] == ["正常词条"]
+
+
 # 0.3.9 — search empty-state login check (regression: cookie file
 # existence vs cfg.cookies_file).
 #

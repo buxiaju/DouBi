@@ -309,6 +309,8 @@ def build_hot_widgets():
         def _populate_table(self) -> None:
             from PySide6.QtWidgets import QTableWidgetItem
 
+            from ..row_actions import share_url_for
+
             self.table.setRowCount(len(self._rows))
             for i, row in enumerate(self._rows):
                 board_name = (
@@ -317,13 +319,30 @@ def build_hot_widgets():
                     or ""
                 )
                 title = row.get("title") or row.get("word") or ""
+                # 0.5.3 实测：抖音热榜对「置顶/头条」条目（is_n1=True）
+                # 不发热度值——hot_value=0、position=None。直接显示 0
+                # 会被读成「没人气」，置顶行显示「置顶」标记。
+                # B 站热搜词行的 hot_value 平台恒为 0（词没有热度值
+                # 这个概念），显示「—」而不是误导性的 0。
                 hot_value = (
                     row.get("hot_value")
                     if row.get("hot_value") is not None
                     else row.get("score")
                     or ""
                 )
-                detail = row.get("share_url") or ""
+                is_word_row = bool(row.get("word") or row.get("sentence_id"))
+                if is_word_row:
+                    if row.get("is_n1") or (
+                        row.get("position") is None
+                        and not row.get("hot_value")
+                    ):
+                        hot_value = "置顶"
+                    elif not hot_value:
+                        hot_value = "—"
+                # 0.5.3：详情列与右键菜单同源——抖音词行没有现成
+                # share_url，走 share_url_for 合成（douyin → 搜索页），
+                # 不再出现「详情列整列空白」。
+                detail = row.get("share_url") or share_url_for(row, self._platform) or ""
                 self.table.setItem(
                     i, 0, QTableWidgetItem(str(board_name)),
                 )

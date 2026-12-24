@@ -863,6 +863,11 @@ async def collect_hot_async(
             for row in rows:
                 if not isinstance(row, dict):
                     continue
+                # 0.5.3 防护：word_list 里偶尔夹带 word 为空的过渡/占位
+                # 记录（用户截图里「整行空白」的来源）。词行没有 word
+                # 就没有意义，CLI 与 GUI 一律滤掉。
+                if not str(row.get("word") or "").strip():
+                    continue
                 record = dict(row)
                 record["board"] = b
                 record.setdefault("board_name", HOT_BOARD_NAMES.get(b, b))
