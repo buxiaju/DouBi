@@ -478,6 +478,36 @@ ffmpeg 路径为主、纯 Python aiohttp 分片下载兜底：
 流式下载 + 进度回调，嗅探层把「真视频直链」和「m3u8 播放列表」分开
 打标（`is_direct_video` / `is_hls`），这里只接前者。
 
+**自定义请求头**（0.5.4 起）：部分 CDN（如抖音 `douyinvod.com`）要求
+请求带 `Referer`，缺失就回 `403` + HTML 页面。调用方通过
+`item.extra["http_headers"]` 或 `options.extra["http_headers"]` 注入，
+**item 级优先**；两者会合并。
+
+### 7.6.1 DouyinSignedEngine（`engines/douyin_signed.py`，0.5.4 起）
+
+抖音单条视频的专用引擎，存在的理由是 yt-dlp 的 `DouyinIE` 已失效：
+它用**未签名**的 `/aweme/v1/web/aweme/detail/` 拿元数据，被抖音 Argus
+风控插件拦成 `403 Blocked by ArgusSecurityPlugin Uifid Not Found`，
+yt-dlp 随后抛出误导性的 `Fresh cookies (not necessarily logged in) are
+needed`（实测 cookie 齐全且未过期，坏的是请求没带 `uifid` + 签名）。
+
+流程：签名取 aweme detail → `platforms/douyin/playurl.py` 选清晰度档位
+与 CDN 直链 → 交给 `DirectHttpEngine` 下载（带 `Referer`）。
+
+三个关键取舍：
+
+- **在下载期解析直链，不在解析期**——CDN 直链有 TTL；且解析期改写
+  `source_url` 会破坏 manifest / 去重 / 重试（它们依赖它是页面 URL）。
+- **一套实现覆盖全部抖音入口**——单条 / 搜索 / 热榜 / 用户主页 / 合集
+  子项的 `source_url` 都是 `/video/{aweme_id}` 形态，引擎只看它就能接管。
+- **降级链**——签名单档失败 → 换同档其它 CDN 镜像 → 换同高度其它编码 →
+  换下一档 → 最后落默认引擎。
+
+清晰度档位语义（`playurl.py` 的 `gear_name` 映射）是**实测钉死**的：
+`adapt_lowest_4_1` 是 4K（3840x2160 hevc），`normal_1080_0` 是
+1920x1080 h264；`adapt*` 是 ABR 阶梯（低码率、画质更差），`normal*` /
+`low*` 才是标准 progressive 档，所以选档**档族优先于分辨率**。
+
 ### 7.7 子进程监督器（`engines/_subproc.py::run_supervised_subprocess`）
 
 nm3u8dl / m3u8 两个引擎的所有子进程都从这一个监督器拉起，它负责四件事：
@@ -521,6 +551,8 @@ nm3u8dl / m3u8 两个引擎的所有子进程都从这一个监督器拉起，�
 1. `Nm3u8dlEngine` —— 嗅探 HLS 首选
 2. `M3u8Engine` —— nm3u8dl 二进制不在时兜底
 3. `DirectHttpEngine` —— 直链视频
+4. `DouyinSignedEngine` —— 抖音单条视频（签名取直链；yt-dlp 的 DouyinIE
+   已被 Argus 风控拦死，详见 §7.6.1）
 
 都不命中才落默认引擎。这保证：平台适配器（抖音/B站/YouTube）解析出
 的容器照走 yt-dlp，而嗅探层的裸 m3u8 / 直链由专职引擎处理。

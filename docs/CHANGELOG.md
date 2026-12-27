@@ -4,6 +4,7 @@
 >
 > | 版本 | 日期 | 一句话摘要 |
 > | --- | --- | --- |
+> | 0.5.4 | 2026-12-27 | **抖音下载全量失效修复**：yt-dlp 的 DouyinIE 用未签名请求被 Argus 风控拦（403 Uifid Not Found），误报成「需要新鲜 cookie」；改走本仓签名管线 + 新增 DouyinSignedEngine 直链下载 |
 > | 0.5.3 | 2026-12-24 | 热榜显示修复 ×3（置顶条目显示「置顶」而非 0 / 抖音词行详情列合成搜索链接 / 空 word 行滤除）+ msToken mssdk 端点 /web/common→/web/report 修复 + 搜索页风控文案如实化 |
 > | 0.5.2 | 2026-12-23 | B 站收藏夹「暂无内容」真根因：list-all 接口 data 从裸数组改成 {"count","list"} 字典，迭代 dict 得键名被 isinstance 滤成静默 0 行；9 个收藏夹 0 报错丢失 |
 > | 0.5.1 | 2026-12-23 | 收藏功能真缺陷修复 ×8：收藏夹名称列空白 / 收藏夹视频行不可下载 / 抖音登录过期无引导 / 切类型不清表不刷新 / 切平台残留 ID / 下钻重复请求 / 旧响应落到新 tab / 名称列被截断；**全量测试 18m52s → 4m43s，跑到 88% 卡死修复** |
@@ -35,6 +36,170 @@
 > - **测试基线**（passed / skipped）→ 见每版段尾的「统计」表，或者直接读 [BUILD.md](BUILD.md) §6.5 / §7 的本地全量 + ci 双口径脚本。
 > - **构建产物基线**（体积 / SHA256）→ 见 [BUILD.md](BUILD.md) §6.5 的「实测基线速查表」。
 > - **检索**：编辑器用 `Ctrl+F` 搜版本号（如 `0.3.6` 或 `M6.48`）是最快的跳转方式。
+
+## 0.5.4 (2026-12-27) — 抖音下载全量失效：yt-dlp 未签名请求被 Argus 风控拦
+
+**需求**：用户实测反馈抖音视频下载失败，链接是合集页
+`https://www.douyin.com/collection/7578183816217364531/1?previous_page=personal_homepage`。
+
+### 一、症状
+
+任何抖音视频都下不下来，CLI / GUI / REST / MCP 四端一致：
+
+```
+ERROR: [Douyin] 7561793938206559488: Fresh cookies (not necessarily logged in)
+  are needed; please report this issue on https://github.com/yt-dlp/yt-dlp/issues
+```
+
+同时伴随两个次生症状：
+
+- 解析阶段元数据全空——适配器走 yt-dlp 拿不到 info dict，回退成
+  `title=""` 的「minimal item」，GUI 里连视频名都不显示；
+- 报错文案**完全指错方向**——它说「需要新鲜 cookie」，而用户的 cookie
+  明明是好的。
+
+### 二、根因：两道**串行**的 Argus 风控门
+
+先把「cookie 过期」这个猜想证伪掉——用户的 `~/.doubi/cookies/douyin.txt`
+里 `s_v_web_id` / `ttwid` / `sessionid` / `sessionid_ss` / `odin_tt` 齐全，
+且 `s_v_web_id` 的过期时间戳还没到。cookie 不是原因。
+
+真正的原因是 **yt-dlp 的请求没签名**。yt-dlp 2026.08.19 的 `DouyinIE`
+（`extractor/tiktok.py:1495-1508`）是这样拿元数据的：
+
+```python
+detail = traverse_obj(self._download_json(
+    'https://www.douyin.com/aweme/v1/web/aweme/detail/', video_id,
+    'Downloading web detail JSON', ..., query={'aweme_id': video_id},
+    fatal=False), ('aweme_detail', {dict}))
+if not detail:
+    raise ExtractorError(
+        'Fresh cookies (not necessarily logged in) are needed',
+        expected=not self._get_cookies(self._WEBPAGE_HOST).get('s_v_web_id'))
+```
+
+裸请求、无 `uifid`、无 `a_bogus`、无 `x-secsdk-web-signature`。抖音的
+Argus 风控插件直接拦掉。实测矩阵（探针 `.scratch/probe_dy_matrix.py`）：
+
+| 请求形态 | 抖音返回 |
+| --- | --- |
+| 裸请求（= yt-dlp 的行为） | `403 Blocked by ArgusSecurityPlugin Uifid Not Found` |
+| + `msToken` cookie | `403 ... Uifid Not Found`（**msToken 对这道门无效**） |
+| + `uifid` query | `403 ... Signature Not Found`（过了第一道，撞第二道） |
+| + `uifid` + `a_bogus` + `x-secsdk-web-signature`（本仓 `webapi`） | `200` 正常 aweme_detail |
+
+所以门是**串行**的两道：`uifid` 存在性 → 签名有效性。yt-dlp 一道都过不了，
+拿到的永远是空 body，于是抛出那句以 cookie 为名的误导性报错。
+
+**关键结论**：抖音下载**不能**再依赖 yt-dlp 的 `DouyinIE`。本仓
+`platforms/douyin/webapi.py` 早就有完整签名栈（msToken 实抓 + `a_bogus` +
+`x-secsdk-web-signature` + 会话级 uifid），0.5.3 刚把 msToken 的 mssdk
+端点修好（`/web/common` → `/web/report`）——那套栈一直是好的，只是**下载
+环节从来没走过它**。
+
+### 三、修法
+
+**1. 新增 `platforms/douyin/playurl.py`** — 从签名 aweme detail 里挑清晰度
+档位与 CDN 直链。
+
+抖音在 `video.bit_rate` 里给一条**清晰度阶梯**，每档带 3 个 CDN 镜像。
+`gear_name` 的语义是实测出来的（ffprobe 量真实分辨率，见下表）：
+
+| `gear_name` | 实测分辨率 | 编码 | 码率 (bps) | 档族 |
+| --- | --- | --- | --- | --- |
+| `adapt_lowest_4_1` | 3840x2160 | hevc | 2077426 | adapt_lowest |
+| `adapt_lowest_1440_1` | 2560x1440 | hevc | 1288880 | adapt_lowest |
+| `normal_1080_0` | 1920x1080 | h264 | 1903780 | normal |
+| `adapt_lowest_1080_1` | 1920x1080 | hevc | 779577 | adapt_lowest |
+| `normal_720_0` | 1280x720 | h264 | 1687097 | normal |
+| `low_720_0` | 1280x720 | h264 | 1323498 | low |
+| `low_540_0` | 1024x576 | h264 | 1196481 | low |
+| `adapt_low_540_0` | 1024x576 | h264 | 815747 | adapt_low |
+| `adapt_lowest_720_1` | 1280x720 | hevc | 581025 | adapt_lowest |
+| `adapt_540_1` | 1024x576 | hevc | 528980 | adapt |
+
+两个容易踩的坑：`adapt_lowest_4_1` 里的 `"4"` 是 **4K**（不是 4 像素）；
+`adapt_*` / `adapt_lowest_*` 是 **ABR 自适应阶梯**条目（低码率、画质反而
+不如标准档），`normal_*` / `low_*` 才是标准 progressive 档。
+
+所以选档规则是**档族优先于分辨率**：`best` 落在标准档族最高的
+`normal_1080_0` = 1920x1080 h264——**与旧 yt-dlp 路径实测交付的
+`play_addr`（同为 1920x1080 h264）完全一致**，不引入行为突变；4K 这类
+高码率 ABR 档只在用户显式点名（`max_quality=4k`）时才被选中。
+
+**2. 新增 `engines/douyin_signed.py`** — `DouyinSignedEngine`：签名取
+detail → 选档 → 交给 `DirectHttpEngine` 下载。
+
+三个设计取舍：
+
+- **在下载期解析直链，不在解析期**。CDN 直链有 TTL，解析期拿到几小时
+  后再下就过期了；而且解析期改写 `source_url` 会破坏 manifest / 去重 /
+  重试（它们都依赖它是抖音页面 URL）。
+- **一套实现覆盖全部抖音下载入口**。单条链接、搜索结果、热榜、用户主页、
+  合集子项产出的 `source_url` 都是 `/video/{aweme_id}` 形态，引擎只看
+  `source_url` 就能统一接管，不必在每个入口各改一遍。
+- **降级链**：签名单档失败 → 换同档的其它 CDN 镜像 → 换同高度的其它编码
+  → 换下一档 → 最后交给 pipeline 默认引擎（yt-dlp）。某个 CDN host 抽风
+  不需要重新解析签名。
+- **webapi 实例按 (cookie, proxy) 复用**：`DouyinWebAPI` 首次请求要做
+  msToken + ttwid 两个握手（各一次网络往返），不缓存的话合集批量下载会
+  为**每个视频**重做一遍握手。
+
+**3. `DirectHttpEngine` 支持自定义请求头**（`item.extra["http_headers"]`
+/ `options.extra["http_headers"]`，item 级优先）。
+
+这一条是**实测逼出来的**：抖音 CDN 直链**必须**带
+`Referer: https://www.douyin.com/`，不带就回 `403` + 350 字节的
+`<!DOCTYPE html>`（实测同一 URL：带 Referer → `206 video/mp4`；不带 →
+`403 text/html`）。`download_addr` 例外，不带也能下，但带上也无害。
+
+**4. 适配器元数据改走签名链路**（`platforms/douyin/adapter.py`）。
+
+`_parse_single` 改成**签名优先、yt-dlp 兜底**。原来 yt-dlp 失败会回退成
+`title=""` 的 minimal item（GUI 里连视频名都没有）；现在签名链路直接给全
+标题 / 作者 / 封面 / 时长 / 播放量 / 点赞量。yt-dlp 保留为兜底——万一某条
+抖音路径签名拿不到（比如图集帖），仍有机会由它的专用 extractor 展开。
+
+**5. `webapi.aweme_to_media_item` 的 extra 补 `douyin_aweme_id`** ——
+下载期定位视频用。
+
+### 四、判据
+
+- **真机单条下载**：`/video/7561793938206559488` → 54,284,408 字节，
+  ffprobe 读出 `Duration 00:03:48.11` / `1920x1080 h264 + aac 44.1kHz
+  stereo` / `1849 kb/s`。字节数与 CDN 的 `Content-Length` **完全一致**。
+- **真机合集下载**（用户给的那个链接，走完整 GUI 流程 parse → 展开 →
+  下载子项，限量 2 条）→ 两条都成功：54,284,408 B（3:48.11）与
+  141,526,142 B（4:54.01），均 1920x1080 h264。
+- **路由日志**：`routing ... to douyin_signed engine` +
+  `[douyin_signed] ... -> 4 档位 / 21 个 CDN 直链（首选 1080p h264）`。
+- **新增测试 43 例**（`tests/test_douyin_playurl.py` 21 +
+  `tests/test_douyin_signed_engine.py` 22）全绿；档位映射的期望值是
+  **钉死的实测向量**——抖音改了 gear_name 语义就会红。
+- **回归**：`test_engine_routing.py` + `test_douyin_adapter.py` +
+  `test_douyin_mix.py` 等 247 例全绿；改动文件 ruff 0 error。
+
+### 统计
+
+| 口径 | 0.5.3 | **0.5.4** | 差量 |
+| --- | --- | --- | --- |
+| local 全量 | 1793 passed / 8 skipped | **1837 passed / 8 skipped**（0 失败） | +44（新增抖音直链专项 + 引擎头注入 / 断点隔离） |
+| local 全量耗时 | ~6m00s | **~5m12s** | 持平偏快 |
+| 抖音专项 | — | 43 例（playurl 21 + signed engine 22） | +43 |
+| ruff | 0 error（改动文件） | **0 error**（改动文件） | 持平 |
+
+### 已知限制
+
+- **图集（图文）帖仍走 yt-dlp**：签名 detail 里有 `images` 列表，但下载
+  端没接图集展开逻辑，仍由 yt-dlp 的抖音 extractor 负责——而它当前被
+  Argus 门拦着，所以图集下载**很可能仍然是坏的**。本版修的是视频。
+- **web 端 rendition 带水印**（`video.has_watermark = True`）。这是抖音
+  web API 的固有行为（旧 yt-dlp 路径同样带水印），**不是本版引入的回归**；
+  去水印需要 APP 端接口，不在本版范围。
+- **HEVC 档需要解码器**：显式选 4K / 1440p 会拿到 hevc，Windows 需装
+  HEVC Video Extensions 才能播。默认档是 h264。
+
+版本号单一真源 `src/doubi/__init__.py` 由 0.5.3 升至 0.5.4。
 
 ## 0.5.3 (2026-12-24) — 热榜显示修复 ×3 + msToken mssdk 端点修复 + 搜索风控文案如实化
 

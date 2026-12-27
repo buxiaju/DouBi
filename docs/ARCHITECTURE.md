@@ -526,6 +526,7 @@ item 进 pipeline
       1. Nm3u8dlEngine   （嗅探 HLS 首选，原生二进制处理 AES/ChaCha20/master）
       2. M3u8Engine      （ffmpeg 下载，aiohttp 分片兜底）
       3. DirectHttpEngine（真视频直链 .mp4/.webm）
+      4. DouyinSignedEngine（抖音单条视频：签名取 CDN 直链再下）
   → 都不命中
   → 第二层：默认引擎（cfg.engine：yt-dlp / aria2）
 ```
@@ -533,6 +534,14 @@ item 进 pipeline
 平台适配器（抖音 / B 站 / YouTube）解析出的 item 走默认引擎；嗅探层
 打标的裸 m3u8（`is_hls`）与直链（`is_direct_video`）由专职引擎截获。
 Nm3u8dlEngine 二进制不在（`is_available=False`）时自动让位 M3u8Engine。
+
+**抖音是唯一的例外**（0.5.4 起）：yt-dlp 的 `DouyinIE` 用未签名的
+`/aweme/v1/web/aweme/detail/` 拿元数据，被抖音 Argus 风控插件拦成
+`403 Uifid Not Found`，yt-dlp 误报成「需要新鲜 cookie」。所以抖音视频
+由 `DouyinSignedEngine` 接管——它走本仓自带的签名栈（msToken 实抓 +
+`a_bogus` + `x-secsdk-web-signature`）拿 CDN 直链，再交给
+`DirectHttpEngine` 下载（直链必须带 `Referer`）。详见
+`engines/douyin_signed.py` 与 `platforms/douyin/playurl.py`。
 
 ### 14.2 子进程监督器（`engines/_subproc.py`）
 
