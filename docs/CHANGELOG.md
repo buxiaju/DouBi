@@ -178,6 +178,14 @@ detail → 选档 → 交给 `DirectHttpEngine` 下载。
   **钉死的实测向量**——抖音改了 gear_name 语义就会红。
 - **回归**：`test_engine_routing.py` + `test_douyin_adapter.py` +
   `test_douyin_mix.py` 等 247 例全绿；改动文件 ruff 0 error。
+- **打包基线**：`DouBi-Setup-0.5.4.exe` = **78,272,339 B / 74.6 MB**，
+  SHA256 `ef65a8b0f839b96e7bff72d4ad63dbc55b270f245342a8014be73c5020649726`，
+  NSIS CRC `0x7EEB129A`、压缩率 32.0%；onedir 244,287,056 B / 566 文件；
+  Qt 死重修剪省 45.2 MB。
+- **静默验收零残留**：隔离目录 NSIS `/S` 安装 exit 0 / 11.5s / 566 文件 →
+  启动后 `APP_RESPONDING=True`、标题栏 `豆比下载 0.5.4 · 多平台视频下载器 - DouBi`
+  → 静默卸载 exit 0 / 1.1s → 安装目录、`HKCU\Software\DouBi`、
+  `HKCU\...\Uninstall\DouBi`、开始菜单**全部清空**，残留进程 0。
 
 ### 统计
 
@@ -186,6 +194,7 @@ detail → 选档 → 交给 `DirectHttpEngine` 下载。
 | local 全量 | 1793 passed / 8 skipped | **1837 passed / 8 skipped**（0 失败） | +44（新增抖音直链专项 + 引擎头注入 / 断点隔离） |
 | local 全量耗时 | ~6m00s | **~5m12s** | 持平偏快 |
 | 抖音专项 | — | 43 例（playurl 21 + signed engine 22） | +43 |
+| 安装包 | 80,795,042 B / 77.1 MB | **78,272,339 B / 74.6 MB** | −2.5 MB（Qt 死重修剪） |
 | ruff | 0 error（改动文件） | **0 error**（改动文件） | 持平 |
 
 ### 已知限制

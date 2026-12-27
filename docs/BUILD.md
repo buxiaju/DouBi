@@ -752,6 +752,7 @@ multidict / yarl / propcache / frozenlist 各 1 个），这是 https 分片下�
 | 0.4.3 | 78,328,548 B / 74.7 MB | `b6e10e51…` | — | — | 修「下到 100% 又重来」：supervisor 新增 keepalive 通道（stdout 静默超阈值时探 out_dir 文件活动续命），nm3u8dl/m3u8 双引擎接线；构建沿用 mv 让位 + 手工 .qm 修剪套路（.scratch/pruned-qm-043）。注：该机制是真隐患但非此症状主因（0.4.4 取证推翻） |
 | 0.4.2 | 78,341,136 B / 74.7 MB | `307471d6…` | — | — | 修 nm3u8dl 终端弹窗（CREATE_NO_WINDOW 注入）；onedir 237MB 不变，压缩率 31.7%；构建流程沿用 0.4.1 的 mv 让位 + 手工 .qm 修剪套路（.scratch/pruned-qm-042），一气呵成无新坑 |
 | 0.5.1 | 76,670,375 B / 73.1 MB | `97b0a85c…` | 11.5s | 3.2s | 收藏真缺陷 ×8 + 全量回归二次方劣化修复；onedir **228.8 MB / 554 文件**，压缩率 31.9%，CRC `0xDB5854A6`；静默验收真正零残留（开着程序卸载 → 残留进程 0 / 目录与 HKCU 键清空 / `doubi.db` 无残留），标题栏 i18n PASS |
+| 0.5.4 | 78,272,339 B / 74.6 MB | `ef65a8b0…` | 11.5s | 1.1s | 抖音下载修复（签名直链取代被风控拦死的 yt-dlp）+ 新增 DouyinSignedEngine / playurl.py；onedir **244,287,056 B / 566 文件**，压缩率 32.0%，CRC `0x7EEB129A`；Qt 死重修剪省 45.2 MB；静默验收零残留（目录 / HKCU 两键 / 开始菜单全清 / 残留进程 0），标题栏 `豆比下载 0.5.4` PASS |
 
 > **基线共识**：所有版本实测都达成：CRC footer 写入正确、`*headless_shell*` 与 `*webengine*` 真实文件残留 0；安装包体积跳变先按文件排查（多半是浏览器目录版本漂移），不要急着改打包配置。
 
