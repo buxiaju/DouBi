@@ -328,6 +328,64 @@ class TestDirectHttpEngineDownload:
         engine = DirectHttpEngine()
         assert engine._guess_ext("https://example.com/unknown") == "mp4"
 
+    @pytest.mark.asyncio
+    async def test_item_http_headers_are_forwarded(self, tmp_path):
+        """抖音 CDN 直链必须带 Referer——引擎要把 item 里的头透传下去。"""
+        engine = DirectHttpEngine()
+        item = _make_item(source_url="https://example.com/v", is_direct_video=True)
+        item.extra["http_headers"] = {"Referer": "https://www.douyin.com/"}
+        item.output_template = "hdr_video"
+
+        with patch.object(engine, "_download_file", new_callable=AsyncMock) as mock_dl:
+            mock_dl.return_value = None
+            await engine.download(item, DownloadOptions(output_root=tmp_path))
+
+        headers = mock_dl.call_args.kwargs["headers"]
+        assert headers["Referer"] == "https://www.douyin.com/"
+
+    @pytest.mark.asyncio
+    async def test_options_http_headers_are_merged_and_item_wins(self, tmp_path):
+        """options 级与 item 级的头要合并，同名时 item 优先。"""
+        engine = DirectHttpEngine()
+        item = _make_item(source_url="https://example.com/v", is_direct_video=True)
+        item.extra["http_headers"] = {"Referer": "https://item/", "X-Item": "1"}
+        item.output_template = "hdr_video2"
+        options = DownloadOptions(output_root=tmp_path)
+        options.extra["http_headers"] = {"Referer": "https://opts/", "X-Opts": "1"}
+
+        with patch.object(engine, "_download_file", new_callable=AsyncMock) as mock_dl:
+            mock_dl.return_value = None
+            await engine.download(item, options)
+
+        headers = mock_dl.call_args.kwargs["headers"]
+        assert headers["Referer"] == "https://item/"
+        assert headers["X-Item"] == "1"
+        assert headers["X-Opts"] == "1"
+
+    @pytest.mark.asyncio
+    async def test_resume_key_isolates_partial_files_per_stream(self, tmp_path):
+        """换清晰度档时旧 .part 属于另一条流——用 resume_key 隔离。
+
+        不给 resume_key 时行为不变（.part 后缀就是 .mp4.part）。
+        """
+        engine = DirectHttpEngine()
+        item = _make_item(source_url="https://example.com/v", is_direct_video=True)
+        item.output_template = "resume_video"
+
+        with patch.object(engine, "_download_file", new_callable=AsyncMock) as mock_dl:
+            mock_dl.return_value = None
+            await engine.download(item, DownloadOptions(output_root=tmp_path))
+        plain_part = mock_dl.call_args.args[2]
+        assert plain_part.name.endswith(".mp4.part")
+
+        item.extra["resume_key"] = "dy_1080p_h264"
+        with patch.object(engine, "_download_file", new_callable=AsyncMock) as mock_dl:
+            mock_dl.return_value = None
+            await engine.download(item, DownloadOptions(output_root=tmp_path))
+        keyed_part = mock_dl.call_args.args[2]
+        assert keyed_part.name.endswith(".mp4.dy_1080p_h264.part")
+        assert keyed_part != plain_part
+
 
 # ===========================================================================
 # Pipeline._is_engine_error 错误消息识别

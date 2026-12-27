@@ -41,6 +41,11 @@ class DirectHttpEngine(Engine):
     ``supports()`` returns True when:
     * ``item.extra["is_direct_video"]`` is True (set by GenericAdapter), OR
     * The source_url has a known video extension (.mp4, .webm, etc.).
+
+    **自定义请求头**：部分 CDN（如抖音 ``douyinvod.com``）要求请求带
+    ``Referer``，缺失就回 403 + HTML 页面。调用方可以通过
+    ``item.extra["http_headers"]`` 或 ``options.extra["http_headers"]``
+    注入（item 级优先）。
     """
 
     name = "direct_http"
@@ -91,13 +96,32 @@ class DirectHttpEngine(Engine):
         ext = item.extra.get("sniff_ext") or self._guess_ext(item.source_url) or "mp4"
         output_path = output_path_under(out_dir, basename, ext)
         part_path = output_path.with_suffix(output_path.suffix + ".part")
+        # 「断点流隔离」：同一个 item 若换了直链（抖音换清晰度档就是这样），
+        # 旧的 .part 属于**另一条**媒体流，拿它续传会拼出一个损坏文件。
+        # 调用方给 ``extra["resume_key"]`` 一个标识（抖音用「档位」），不同
+        # 流的 .part 各存各的，互不污染。不给这个键时行为完全不变。
+        resume_key = item.extra.get("resume_key")
+        if resume_key:
+            safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", str(resume_key))[:16]
+            part_path = output_path.with_suffix(
+                output_path.suffix + f".{safe_key}.part"
+            )
 
         url = item.source_url
         logger.info("[direct_http] downloading: %s → %s", url, output_path)
 
+        # 自定义请求头。抖音 CDN 直链**必须**带 ``Referer``（不带回 403 +
+        # HTML），所以引擎允许调用方通过 ``item.extra["http_headers"]`` /
+        # ``options.extra["http_headers"]`` 注入。item 级的优先级更高。
+        headers: dict[str, str] = {}
+        extra_headers = getattr(options, "extra", None) or {}
+        headers.update(extra_headers.get("http_headers") or {})
+        headers.update(item.extra.get("http_headers") or {})
+
         try:
             await self._download_file(
-                aiohttp, url, part_path, output_path, options, on_progress
+                aiohttp, url, part_path, output_path, options, on_progress,
+                headers=headers,
             )
         except asyncio.CancelledError:
             raise
@@ -123,11 +147,13 @@ class DirectHttpEngine(Engine):
         output_path: Path,
         options: DownloadOptions,
         on_progress: Optional[EngineProgressCallback],
+        *,
+        headers: Optional[dict[str, str]] = None,
     ) -> None:
         cancel_flag = getattr(options, "cancel_check", None)
 
         existing = 0
-        headers = {}
+        headers = dict(headers or {})
         if options.resume and part_path.exists():
             existing = part_path.stat().st_size
             if existing > 0:

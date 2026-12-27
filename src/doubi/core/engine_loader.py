@@ -52,9 +52,18 @@ def build_extra_engines() -> list:
     1. Nm3u8dlEngine — 首选，基于 N_m3u8DL-CLI 原生二进制（支持 AES-128 / ChaCha20 / master playlist）
     2. M3u8Engine — 备选，基于 ffmpeg（ffmpeg 优先，aiohttp 兜底）
     3. DirectHttpEngine — 处理直链视频文件（.mp4 / .webm 等）
+    4. DouyinSignedEngine — 抖音单条视频。**必须排在 DirectHttpEngine 之后**：
+       抖音 item 的 ``source_url`` 是页面 URL（无扩展名），两者不会抢；
+       但若将来某条路径给抖音 item 标了 ``is_direct_video``，直链引擎更贴切。
 
     这些引擎在 pipeline._select_engine 中被依次尝试，
     都不命中时回退到默认引擎（yt-dlp / aria2）。
+
+    **为什么抖音要单独一个引擎**：yt-dlp 的 ``DouyinIE`` 用未签名的
+    ``/aweme/v1/web/aweme/detail/`` 拿元数据，被抖音 Argus 风控插件拦成
+    ``403 Uifid Not Found``，yt-dlp 误报成 ``Fresh cookies ... are needed``。
+    DouyinSignedEngine 走本仓自带的签名管线取 CDN 直链再下载。
+    详见 :mod:`doubi.engines.douyin_signed`。
     """
     engines = []
     try:
@@ -75,6 +84,11 @@ def build_extra_engines() -> list:
         engines.append(DirectHttpEngine())
     except Exception as exc:  # pragma: no cover
         logger.warning("DirectHttpEngine 初始化失败: %s", exc)
+    try:
+        from ..engines.douyin_signed import DouyinSignedEngine
+        engines.append(DouyinSignedEngine())
+    except Exception as exc:  # pragma: no cover
+        logger.warning("DouyinSignedEngine 初始化失败: %s", exc)
     return engines
 
 

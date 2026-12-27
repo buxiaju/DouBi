@@ -2250,6 +2250,9 @@ def aweme_to_media_item(aweme: dict[str, Any]) -> MediaItem:
         "view_count": (aweme.get("statistics") or {}).get("play_count"),
         "like_count": (aweme.get("statistics") or {}).get("digg_count"),
         "description": desc,
+        # 下载期（DouyinSignedEngine）靠这个定位视频——source_url 里的
+        # /video/{id} 也能定位，但显式存一份更省事，也避免 URL 形态变化。
+        "douyin_aweme_id": aweme_id,
     }
     if mix_info.get("mix_id"):
         extra["mix_id"] = str(mix_info.get("mix_id"))

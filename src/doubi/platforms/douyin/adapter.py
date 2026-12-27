@@ -164,6 +164,21 @@ class DouyinAdapter(PlatformAdapter):
     async def _parse_single(self, url: str, classified) -> Optional[MediaItem]:
         media_type = _TYPE_TO_MEDIA.get(classified.type, MediaType.VIDEO)
 
+        # 2026-12-27 起：**签名链路优先**。
+        #
+        # yt-dlp 的 DouyinIE 用未签名的 ``/aweme/v1/web/aweme/detail/`` 拿
+        # 元数据，抖音 Argus 风控插件回 ``403 Uifid Not Found``，yt-dlp 随
+        # 后抛出误导性的 ``Fresh cookies ... are needed``。实测 cookie 齐全
+        # 且未过期——坏的是请求没带 uifid + 签名。本仓 webapi 带全套签名
+        # （msToken 实抓 + a_bogus + x-secsdk-web-signature），能稳定拿到
+        # 完整 aweme。
+        #
+        # yt-dlp 保留为**兜底**：万一某条抖音路径签名拿不到（比如图集帖），
+        # 仍有机会由 yt-dlp 的专用 extractor 展开。
+        signed = await self._parse_single_signed(url, classified, media_type)
+        if signed is not None:
+            return signed
+
         info = await self.api.fetch(url)
         if info is None:
             # Couldn't get metadata (network error, private, deleted).
@@ -181,6 +196,40 @@ class DouyinAdapter(PlatformAdapter):
 
         item = self.api.to_media_item(info, url)
         # Preserve our URL-derived media_type when yt-dlp's guess is ambiguous
+        if media_type is not MediaType.VIDEO:
+            item.media_type = media_type
+        return item
+
+    async def _parse_single_signed(
+        self, url: str, classified, media_type: MediaType,
+    ) -> Optional[MediaItem]:
+        """签名链路取单条视频元数据。失败返回 ``None``（调用方回退 yt-dlp）。
+
+        产出的 item 带 ``extra["douyin_aweme_id"]``——下载期
+        :class:`~doubi.engines.douyin_signed.DouyinSignedEngine` 靠它（以及
+        ``source_url`` 里的 ``/video/{id}``）定位视频。
+        """
+        aweme_id = str(classified.item_id or "").strip()
+        if not aweme_id.isdigit():
+            return None
+        try:
+            detail = await self.webapi.get_video_detail(aweme_id)
+        except Exception:
+            logger.debug("signed detail failed for %s", aweme_id, exc_info=True)
+            return None
+        if not detail:
+            logger.info("signed detail empty for %s", aweme_id)
+            return None
+
+        item = aweme_to_media_item(detail)
+        # ``aweme_to_media_item`` 把 source_url 规范成 /video/{id}；
+        # 这里保留调用方给的 URL（modal_id 形态已经被 parse() 改写过，
+        # 这里再统一一次，避免两处形态不一致）。
+        item.source_url = url
+        item.item_id = aweme_id
+        item.extra["douyin_aweme_id"] = aweme_id
+        # Preserve our URL-derived media_type when the payload's guess is
+        # ambiguous（NOTE / GALLERY 一定是图集，即使载荷里没带 images）。
         if media_type is not MediaType.VIDEO:
             item.media_type = media_type
         return item
