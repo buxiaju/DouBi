@@ -518,7 +518,14 @@ def test_adapter_parse_modal_id_url_is_canonicalized(monkeypatch):
         seen["fetch_url"] = url
         return None
     monkeypatch.setattr(a.api, "fetch", _fake_fetch)
+    # 固定进入后备解析分支，避免首选解析成功时跳过 fetch。
+    async def _no_metadata(url, classified, media_type):
+        seen["primary_url"] = url
+        return None
+
+    monkeypatch.setattr(a, "_parse_single_signed", _no_metadata)
     item = asyncio.run(a.parse("https://www.douyin.com/jingxuan?modal_id=7676517073484352822"))
+    assert seen["primary_url"] == "https://www.douyin.com/video/7676517073484352822"
     assert item is not None
     assert item.item_id == "7676517073484352822"
     canonical = "https://www.douyin.com/video/7676517073484352822"

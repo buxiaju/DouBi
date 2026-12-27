@@ -192,6 +192,29 @@ def test_explicit_720p_excludes_higher_tiers():
     )
     top = select_renditions(detail, "720p")[0]
     assert top.resolution == 720
+    assert [r.resolution for r in select_renditions(detail, "720p")] == [720, 540, 0, 0]
+
+
+def test_best_does_not_upgrade_to_4k_on_failure():
+    detail = _detail(_br("normal_1080_0"), _br("adapt_lowest_4_1"), _br("low_720_0"))
+    assert [r.resolution for r in select_renditions(detail)] == [1080, 720, 0, 0]
+
+
+def test_higher_bitrate_urls_first_and_no_repeated_attempts():
+    low = _br("normal_720_0", bitrate=100, hosts=("a", "a"))
+    high = _br("normal_720_0", bitrate=900, hosts=("b", "b"))
+    detail = _detail(low, high, download=False)
+    detail["video"]["play_addr"] = low["play_addr"]
+    for entries in ([low, high], [high, low]):
+        detail["video"]["bit_rate"] = entries
+        attempts = [url for r in select_renditions(detail) for url in r.urls]
+        assert attempts == [high["play_addr"]["url_list"][0], low["play_addr"]["url_list"][0]]
+
+
+def test_invalid_ladder_keeps_default_addresses():
+    detail = _detail()
+    detail["video"]["bit_rate"] = 123
+    assert [r.gear for r in select_renditions(detail)] == ["play_addr", "download_addr"]
 
 
 def test_explicit_quality_below_every_rendition_uses_lowest_available():

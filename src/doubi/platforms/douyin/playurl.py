@@ -76,7 +76,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 logger = logging.getLogger("doubi.platforms.douyin.playurl")
@@ -240,8 +240,11 @@ def extract_renditions(detail: dict[str, Any]) -> list[PlayRendition]:
     if not isinstance(video, dict):
         return []
 
-    merged: dict[tuple[int, str, str], PlayRendition] = {}
-    for entry in video.get("bit_rate") or []:
+    groups: dict[tuple[int, str, str], list[PlayRendition]] = {}
+    ladder = video.get("bit_rate")
+    if not isinstance(ladder, list):
+        ladder = []
+    for entry in ladder:
         if not isinstance(entry, dict):
             continue
         gear = str(entry.get("gear_name") or "")
@@ -259,29 +262,15 @@ def extract_renditions(detail: dict[str, Any]) -> list[PlayRendition]:
         except (TypeError, ValueError):
             bitrate = 0
         key = (resolution, codec, family)
-        existing = merged.get(key)
-        if existing is None:
-            merged[key] = PlayRendition(
-                resolution=resolution,
-                codec=codec,
-                bitrate=bitrate,
-                gear=gear,
-                family=family,
-                urls=tuple(urls),
-            )
-            continue
-        # 同一档位重复出现（不同 CDN host）——URL 合并，码率取高的
-        extra = tuple(u for u in urls if u not in existing.urls)
-        merged[key] = PlayRendition(
-            resolution=existing.resolution,
-            codec=existing.codec,
-            bitrate=max(existing.bitrate, bitrate),
-            gear=existing.gear,
-            family=existing.family,
-            urls=existing.urls + extra,
+        groups.setdefault(key, []).append(
+            PlayRendition(resolution, codec, bitrate, gear, family, tuple(urls))
         )
 
-    renditions = list(merged.values())
+    renditions = []
+    for group in groups.values():
+        # 先排码率再合并，确保首个地址与标注码率一致；同码率保持原顺序。
+        group.sort(key=lambda r: r.bitrate, reverse=True)
+        renditions.append(replace(group[0], urls=tuple(rendition_urls(group))))
 
     # 兜底档：play_addr / download_addr（清晰度未知 → resolution=0，排序垫底）
     for container, gear in (
@@ -365,16 +354,16 @@ def select_renditions(
             else:
                 chosen = sorted(renditions, key=lambda r: r.sort_key)[0]
 
-    head_resolution = chosen.resolution
-    head = sorted(
-        (r for r in renditions if r.resolution == head_resolution),
-        key=lambda r: r.sort_key,
-    )
-    rest = sorted(
-        (r for r in renditions if r.resolution != head_resolution),
-        key=lambda r: r.sort_key,
-    )
-    return head + rest
+    # 同档优先，失败只降档。未知高度的默认地址保留在末尾。
+    candidates = (r for r in renditions if r.resolution <= chosen.resolution)
+    seen: set[str] = set()
+    result = []
+    for rendition in sorted(candidates, key=lambda r: r.sort_key):
+        urls = tuple(u for u in dict.fromkeys(rendition.urls) if u not in seen)
+        if urls:
+            seen.update(urls)
+            result.append(replace(rendition, urls=urls))
+    return result
 
 
 def rendition_urls(renditions: list[PlayRendition]) -> list[str]:
@@ -383,12 +372,7 @@ def rendition_urls(renditions: list[PlayRendition]) -> list[str]:
     首选档位的所有 CDN 镜像排前面，其余档位依次垫后——某个 host 403 /
     超时了就换下一个，不用重新解析签名。
     """
-    urls: list[str] = []
-    for rendition in renditions:
-        for url in rendition.urls:
-            if url not in urls:
-                urls.append(url)
-    return urls
+    return list(dict.fromkeys(url for rendition in renditions for url in rendition.urls))
 
 
 __all__ = [
